@@ -121,8 +121,8 @@ static bool has_root_escape(const char *req_path) {
   return false;
 }
 
-/* Streams an open file descriptor to sockfd in fixed-size chunks. */
-static void stream_fd(int sockfd, int fd) {
+/* Streams an open file descriptor to conn in fixed-size chunks. */
+static void stream_fd(net_conn_t *conn, int fd) {
   unsigned char chunk[FILE_CHUNK_SIZE];
   for (;;) {
     ssize_t n = read(fd, chunk, sizeof(chunk));
@@ -135,7 +135,7 @@ static void stream_fd(int sockfd, int fd) {
     if (n == 0) {
       break;
     }
-    if (net_write_all(sockfd, chunk, (size_t)n) < 0) {
+    if (net_conn_write_all(conn, chunk, (size_t)n) < 0) {
       break;
     }
   }
@@ -445,7 +445,7 @@ static void format_server_header(const char *server_header, char *buf, size_t bu
   }
 }
 
-void http_send_error(int sockfd,
+void http_send_error(net_conn_t *conn,
                      int status,
                      const char *docroot_real,
                      bool is_head,
@@ -479,9 +479,9 @@ void http_send_error(int sockfd,
               srv_line,
               (long long)st.st_size);
           if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-            net_write_all(sockfd, header, (size_t)hlen);
+            net_conn_write_all(conn, header, (size_t)hlen);
             if (!is_head) {
-              stream_fd(sockfd, fd);
+              stream_fd(conn, fd);
             }
           }
           close(fd);
@@ -532,14 +532,14 @@ void http_send_error(int sockfd,
   }
 
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    net_write_all(sockfd, header, (size_t)hlen);
+    net_conn_write_all(conn, header, (size_t)hlen);
     if (!is_head && blen > 0) {
-      net_write_all(sockfd, body, (size_t)blen);
+      net_conn_write_all(conn, body, (size_t)blen);
     }
   }
 }
 
-void http_send_redirect(int sockfd, const char *location, const char *server_header) {
+void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header) {
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
 
@@ -556,25 +556,25 @@ void http_send_redirect(int sockfd, const char *location, const char *server_hea
       srv_line,
       location);
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    net_write_all(sockfd, header, (size_t)hlen);
+    net_conn_write_all(conn, header, (size_t)hlen);
   }
 }
 
-int http_serve_file(int sockfd,
+int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header) {
   int fd = open(file_path, O_RDONLY);
   if (fd < 0) {
     int err_status = (errno == EACCES) ? 403 : 404;
-    http_send_error(sockfd, err_status, NULL, req->method == HTTP_METHOD_HEAD, server_header);
+    http_send_error(conn, err_status, NULL, req->method == HTTP_METHOD_HEAD, server_header);
     return err_status;
   }
 
   struct stat st;
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     close(fd);
-    http_send_error(sockfd, 403, NULL, req->method == HTTP_METHOD_HEAD, server_header);
+    http_send_error(conn, 403, NULL, req->method == HTTP_METHOD_HEAD, server_header);
     return 403;
   }
 
@@ -601,7 +601,7 @@ int http_serve_file(int sockfd,
           srv_line,
           last_mod);
       if (nlen > 0 && (size_t)nlen < sizeof(not_mod)) {
-        net_write_all(sockfd, not_mod, (size_t)nlen);
+        net_conn_write_all(conn, not_mod, (size_t)nlen);
       }
       close(fd);
       return 304;
@@ -644,8 +644,8 @@ int http_serve_file(int sockfd,
   }
 
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    if (net_write_all(sockfd, header, (size_t)hlen) >= 0 && req->method == HTTP_METHOD_GET) {
-      stream_fd(sockfd, fd);
+    if (net_conn_write_all(conn, header, (size_t)hlen) >= 0 && req->method == HTTP_METHOD_GET) {
+      stream_fd(conn, fd);
     }
   }
 

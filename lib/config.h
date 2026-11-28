@@ -23,6 +23,7 @@
 #include "version.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 
 /*
  * Runtime configuration for bzot. Initialized from BZOT_DEFAULT_CONFIG and
@@ -34,6 +35,9 @@ typedef struct {
   const char *bind_addr;
   bool send_server_header;
   const char *server_identity;
+  const char *tls_cert;
+  const char *tls_key;
+  const char *user;
 } bzot_config_t;
 
 static const bzot_config_t BZOT_DEFAULT_CONFIG = {
@@ -42,6 +46,9 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .bind_addr = "127.0.0.1",
     .send_server_header = true,
     .server_identity = "bzot/" BZOT_VERSION,
+    .tls_cert = NULL,
+    .tls_key = NULL,
+    .user = NULL,
 };
 
 #endif /* BZOT_CONFIG_H */

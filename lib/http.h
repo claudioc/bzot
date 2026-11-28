@@ -20,6 +20,8 @@
 #ifndef BZOT_HTTP_H
 #define BZOT_HTTP_H
 
+#include "net.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
@@ -80,22 +82,22 @@ int http_resolve_path(const char *docroot_real,
  * Sends an HTTP error response (serving <docroot_real>/404.html on 404 if
  * present). Includes a Server header when server_header is non-NULL.
  */
-void http_send_error(int sockfd,
+void http_send_error(net_conn_t *conn,
                      int status,
                      const char *docroot_real,
                      bool is_head,
                      const char *server_header);
 
 /* Sends a 301 Moved Permanently redirect to the given Location. */
-void http_send_redirect(int sockfd, const char *location, const char *server_header);
+void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header);
 
 /*
- * Serves a resolved regular file over sockfd, handling If-Modified-Since (304),
+ * Serves a resolved regular file over conn, handling If-Modified-Since (304),
  * HEAD requests (headers only), and chunked streaming for GET requests.
  * Includes a Server header when server_header is non-NULL.
  * Returns the HTTP status code sent (200, 304, 403, or 404).
  */
-int http_serve_file(int sockfd,
+int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header);

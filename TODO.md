@@ -11,7 +11,7 @@ Roadmap to use `bzot` as a minimal HTTPS server for serving the static blog on a
 - [x] Cap concurrent worker processes (`MAX_WORKERS`, reply `503 Service Unavailable` when full)
 
 ## Phase 2: Static File Serving (done)
-- [x] CLI flags: port (`-p`), document root (`-d`), optional bind address (`-b`)
+- [x] CLI flags: port (`-p`), document root (`-d`), optional bind address (`-b`), server identity (`-s`), version (`-v`)
 - [x] HTTP/1.1 request line parsing (`GET` and `HEAD`; `405 Method Not Allowed` for other methods, `400 Bad Request` for malformed requests)
 - [x] Strip query string and perform safe URL decoding (reject `%00` / null bytes)
 - [x] Path traversal protection: resolve with `realpath()` and verify the target stays inside the canonical document root
@@ -20,20 +20,22 @@ Roadmap to use `bzot` as a minimal HTTPS server for serving the static blog on a
   - Serve `index.html` automatically inside directories
 - [x] Error responses: `404 Not Found` (serving `<docroot>/404.html` if present), `403`, `400`, `405`
 - [x] MIME type map (`.html`, `.css`, `.js`, `.xml`, `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.ico`, `.woff2`, `.txt`)
-- [x] Standard HTTP headers: `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, `Connection: close`
+- [x] Standard HTTP headers: `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, `Connection: close`
 - [x] Support `If-Modified-Since` -> `304 Not Modified`
 - [x] Stream files in chunks (avoid loading large files entirely into RAM)
 - [x] Unit and integration tests for Phase 2 (`200`, `301`, `304`, `400`, `403`, `404`, `405`, `431`, `HEAD`, streaming)
 
-## Phase 3: TLS (OpenSSL) & Hetzner Deployment
-- [ ] Dedicated `lib/tls.h` / `lib/tls.c` module:
-  - Fully encapsulate OpenSSL (no OpenSSL headers or internals exposed in `main.c`)
-  - Internal library setup helper plus a minimal public API: `tls_init(cert_path, key_path)`, `tls_accept(fd)`, `tls_read(...)`, `tls_write(...)`, `tls_close(...)`, `tls_shutdown()`
+## Phase 3: TLS (OpenSSL) & Hetzner Deployment (done)
+- [x] Dedicated `lib/tls.h` / `lib/tls.c` module:
+  - Fully encapsulates OpenSSL (no OpenSSL headers or internals exposed in `main.c` or `lib/http.c`)
+  - Internal library setup helper plus minimal public API: `tls_init`, `tls_accept`, `tls_read`, `tls_write_all`, `tls_close`, `tls_shutdown`
   - CLI flags for certificate and key (`-c`, `-k`), falling back to plain HTTP for local testing when omitted
-- [ ] Use a **Cloudflare Origin Certificate** (15-year validity, Cloudflare **Full (Strict)** mode, no certbot/renewal needed)
-- [ ] Drop privileges (`-u user`, `setgid`/`setuid`) after binding port 443
-- [ ] Compact logging to stdout/stderr (suitable for `journald`)
-- [ ] `systemd` unit file for Hetzner + firewall rules (port 443 open only to Cloudflare IPs)
+- [x] Document **Cloudflare Origin Certificate** (15-year validity, Cloudflare **Full (Strict)** mode)
+- [x] Drop privileges (`-u user`, `initgroups`/`setgid`/`setuid`) after binding port 443 and loading TLS keys
+- [x] Compact access logging to stdout (`access_log`, suitable for `journald`)
+- [x] `systemd` unit file and firewall guide in `README.md`
+- [x] HTTPS integration tests in `tests/test_server.py`
 
 ## Future Ideas (maybe)
+- [ ] Load `bzot_config_t` from a config file (overridden by CLI flags)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)

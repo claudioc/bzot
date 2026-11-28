@@ -15,9 +15,48 @@ But what can I do? A network server, of course. And why HTTP? Well, because…
 
 ## Build and Run
 
+TLS support (OpenSSL) is enabled by default (`TLS=1`), which requires OpenSSL development headers:
+
+- **macOS (Homebrew):** `brew install openssl@3`
+- **Ubuntu / Debian:** `sudo apt install libssl-dev`
+
+Build and run:
+
 ```sh
 make
 ./bzot -p 8081 -d /path/to/site
+```
+
+To build a zero-dependency HTTP-only binary without OpenSSL:
+
+```sh
+make clean && make TLS=0
+```
+
+Run with HTTPS (TLS 1.2+):
+
+```sh
+./bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -u www-data
+```
+
+To test HTTPS locally with a self-signed certificate:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /tmp/bzot-key.pem -out /tmp/bzot-cert.pem \
+  -days 30 -subj "/CN=localhost"
+
+./bzot -p 8443 -d /path/to/site -c /tmp/bzot-cert.pem -k /tmp/bzot-key.pem
+curl -k https://127.0.0.1:8443/
+```
+
+To avoid browser certificate warnings (`ERR_CERT_AUTHORITY_INVALID`) during local testing, use [`mkcert`](https://github.com/FiloSottile/mkcert) to install a local trusted CA and generate a browser-trusted cert for `localhost`:
+
+```sh
+brew install mkcert
+mkcert -install
+mkcert -cert-file /tmp/bzot-cert.pem -key-file /tmp/bzot-key.pem localhost 127.0.0.1
+./bzot -p 8443 -d /path/to/site -c /tmp/bzot-cert.pem -k /tmp/bzot-key.pem
 ```
 
 CLI options:
@@ -25,7 +64,10 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/x.y.z`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.3.0`)
+- `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
+- `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
+- `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -37,8 +79,8 @@ Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
 - Serves `<docroot>/404.html` on missing files when present, otherwise a plain-text `404 Not Found`.
-- Sets `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
-- Streams files in 16 KiB chunks.
+- Sets `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
+- Streams files in 16 KiB chunks over plain TCP or TLS.
 
 To remove build artifacts:
 
@@ -48,28 +90,30 @@ make clean
 
 ## Running Tests
 
-The test suite includes C unit tests (`tests/test_unit.c`) and Python integration tests (`tests/test_server.py`, using only the Python 3 standard library):
+The test suite includes C unit tests (`tests/test_unit.c`) and Python integration tests (`tests/test_server.py`, covering both HTTP and HTTPS using only the Python 3 standard library + `openssl` CLI):
 
 ```sh
 make test
 ```
 
-## Running as a Service (Ubuntu / systemd)
+## Running as a Service (Ubuntu / systemd + Cloudflare)
 
 `bzot` intentionally runs in the foreground and logs to `stdout`/`stderr`. On Ubuntu or other `systemd`-based Linux servers, let `systemd` run it in the background, restart it on failure, and capture logs in `journald`.
+
+When sitting behind Cloudflare in **Full (Strict)** SSL/TLS mode, generate a free 15-year **Cloudflare Origin Certificate** and save the certificate and private key to `/etc/bzot/origin.pem` and `/etc/bzot/origin.key` (`chmod 600` owned by `root` or `www-data`).
 
 Create `/etc/systemd/system/bzot.service`:
 
 ```ini
 [Unit]
-Description=bzot static HTTP server
+Description=bzot static HTTPS server
 After=network.target
 
 [Service]
 Type=simple
 User=www-data
 Group=www-data
-ExecStart=/usr/local/bin/bzot -b 0.0.0.0 -p 80 -d /var/www/site
+ExecStart=/usr/local/bin/bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key
 Restart=on-failure
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -88,7 +132,9 @@ sudo systemctl status bzot
 journalctl -u bzot -f
 ```
 
-`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind privileged ports (`80`/`443`) while running as an unprivileged user (`www-data`).
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
+
+On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners.
 
 ## Goals
 
@@ -111,4 +157,4 @@ Also[segmentation fault]
 - [x] Core hardening (bounded headers, signal handling, I/O timeouts, worker cap)
 - [x] Unit and integration test suite
 - [x] Parse HTTP/1.1 requests and serve static files
-- [ ] Add TLS via OpenSSL and deploy (see [TODO.md](TODO.md))
+- [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide

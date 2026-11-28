@@ -1,6 +1,6 @@
 /**
  * Bzot - The useless HTTP server
- * lib/net.c: Implementation of POSIX socket options, I/O timeouts, and write_all.
+ * lib/net.c: Implementation of POSIX socket options, I/O timeouts, and transport I/O.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -62,4 +62,35 @@ ssize_t net_write_all(int fd, const void *buf, size_t len) {
   }
 
   return (ssize_t)written;
+}
+
+ssize_t net_conn_read(net_conn_t *conn, void *buf, size_t len) {
+  if (conn->tls != NULL) {
+    return tls_read(conn->tls, buf, len);
+  }
+  for (;;) {
+    ssize_t n = read(conn->fd, buf, len);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return n;
+  }
+}
+
+ssize_t net_conn_write_all(net_conn_t *conn, const void *buf, size_t len) {
+  if (conn->tls != NULL) {
+    return tls_write_all(conn->tls, buf, len);
+  }
+  return net_write_all(conn->fd, buf, len);
+}
+
+void net_conn_close(net_conn_t *conn) {
+  if (conn->tls != NULL) {
+    tls_close(conn->tls);
+    conn->tls = NULL;
+  }
+  if (conn->fd >= 0) {
+    close(conn->fd);
+    conn->fd = -1;
+  }
 }

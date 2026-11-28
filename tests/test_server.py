@@ -20,6 +20,7 @@ import concurrent.futures
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -29,6 +30,12 @@ import unittest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BZOT_BIN = os.path.join(REPO_ROOT, "bzot")
 HOST = "127.0.0.1"
+
+
+# Queries bzot -v to determine whether this binary was built with TLS=1.
+def bzot_has_tls() -> bool:
+    res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
+    return "+tls" in res.stdout
 
 
 # Finds an unused local TCP port for the test server instance.
@@ -130,7 +137,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.2.0")
+        self.assertEqual(headers["server"], "bzot/0.3.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -291,11 +298,33 @@ class BzotIntegrationTest(unittest.TestCase):
         for status in results:
             self.assertEqual(status, "HTTP/1.1 200 OK")
 
-    # Testing whether -v prints the version string and exits cleanly with code 0.
+    # Testing whether -v prints the version string (with +tls when compiled in) and exits 0.
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        self.assertEqual(res.stdout.strip(), "bzot 0.2.0")
+        expected = "bzot 0.3.0 (+tls)" if bzot_has_tls() else "bzot 0.3.0"
+        self.assertEqual(res.stdout.strip(), expected)
+
+    # Testing whether passing -c without -k fails fast with a non-zero exit code.
+    def test_tls_missing_key_fails(self) -> None:
+        res = subprocess.run(
+            [BZOT_BIN, "-c", "/nonexistent.pem"], capture_output=True, text=True, timeout=2
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("-k", res.stderr)
+
+    # Testing whether passing -c and -k to a TLS=0 build reports that TLS is not compiled in.
+    def test_tls_disabled_build_rejects_cert_flags(self) -> None:
+        if bzot_has_tls():
+            self.skipTest("Binary built with TLS=1")
+        res = subprocess.run(
+            [BZOT_BIN, "-c", "/a.pem", "-k", "/b.key"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("TLS support is not compiled in", res.stderr)
 
     # Testing whether -s spoofs the Server header or omits it when given an empty string.
     def test_server_header_override_and_disable(self) -> None:
@@ -328,6 +357,130 @@ class BzotIntegrationTest(unittest.TestCase):
             finally:
                 proc.send_signal(signal.SIGTERM)
                 proc.communicate(timeout=3)
+
+
+@unittest.skipUnless(bzot_has_tls(), "bzot built without TLS support (TLS=0)")
+class BzotTlsIntegrationTest(unittest.TestCase):
+    # Generates a temporary self-signed cert/key and starts bzot in HTTPS mode.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = os.path.join(cls.tmpdir.name, "www")
+        os.makedirs(cls.docroot)
+        with open(os.path.join(cls.docroot, "index.html"), "wb") as f:
+            f.write(b"<h1>Hello over HTTPS!</h1>\n")
+
+        cls.cert_path = os.path.join(cls.tmpdir.name, "cert.pem")
+        cls.key_path = os.path.join(cls.tmpdir.name, "key.pem")
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", cls.key_path,
+                "-out", cls.cert_path,
+                "-days", "1",
+                "-subj", "/CN=localhost",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        cls.port = find_free_port()
+        cls.ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        cls.ssl_ctx.check_hostname = False
+        cls.ssl_ctx.verify_mode = ssl.CERT_NONE
+
+        cls.proc = subprocess.Popen(
+            [
+                BZOT_BIN,
+                "-p", str(cls.port),
+                "-b", HOST,
+                "-d", cls.docroot,
+                "-c", cls.cert_path,
+                "-k", cls.key_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                out, err = cls.proc.communicate()
+                raise RuntimeError(f"bzot TLS exited early ({cls.proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, cls.port), timeout=0.3) as raw_sock:
+                    with cls.ssl_ctx.wrap_socket(raw_sock, server_hostname="localhost"):
+                        return
+            except (ConnectionRefusedError, OSError):
+                time.sleep(0.05)
+        cls.proc.kill()
+        raise RuntimeError("Timed out waiting for bzot TLS to listen")
+
+    # Testing whether bzot in HTTPS mode shuts down cleanly (exit code 0) on SIGTERM.
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.send_signal(signal.SIGTERM)
+        out, err = cls.proc.communicate(timeout=3)
+        cls.tmpdir.cleanup()
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"Expected clean TLS shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
+            )
+
+    def send_tls(self, payload: bytes) -> bytes:
+        with socket.create_connection((HOST, self.port), timeout=2) as raw_sock:
+            with self.ssl_ctx.wrap_socket(raw_sock, server_hostname="localhost") as sock:
+                sock.sendall(payload)
+                return recv_all(sock)
+
+    # Testing whether HTTPS GET / returns 200 OK with expected Server header and HTML body.
+    def test_https_get_root(self) -> None:
+        status, headers, body = parse_response(
+            self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["server"], "bzot/0.3.0")
+        self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+        self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
+
+    # Testing whether HTTPS HEAD returns 200 OK with Content-Length and empty body.
+    def test_https_head(self) -> None:
+        status, headers, body = parse_response(
+            self.send_tls(b"HEAD /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["content-length"], str(len(b"<h1>Hello over HTTPS!</h1>\n")))
+        self.assertEqual(body, b"")
+
+    # Testing whether HTTPS returns 404 Not Found for missing files.
+    def test_https_not_found(self) -> None:
+        status, _, _ = parse_response(
+            self.send_tls(b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 404 Not Found")
+
+    # Testing whether HTTPS honors If-Modified-Since with 304 Not Modified.
+    def test_https_if_modified_since_304(self) -> None:
+        _, headers, _ = parse_response(
+            self.send_tls(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        last_mod = headers["last-modified"].encode("ascii")
+        status, _, body = parse_response(
+            self.send_tls(
+                b"GET /index.html HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"If-Modified-Since: " + last_mod + b"\r\n\r\n"
+            )
+        )
+        self.assertEqual(status, "HTTP/1.1 304 Not Modified")
+        self.assertEqual(body, b"")
+
+    # Testing whether HTTPS rejects oversized headers with 431 Request Header Fields Too Large.
+    def test_https_oversized_headers_431(self) -> None:
+        big_req = b"GET / HTTP/1.1\r\nX-Big: " + (b"A" * 9000) + b"\r\n\r\n"
+        status, _, _ = parse_response(self.send_tls(big_req))
+        self.assertEqual(status, "HTTP/1.1 431 Request Header Fields Too Large")
 
 
 if __name__ == "__main__":

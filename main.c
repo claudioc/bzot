@@ -1,6 +1,7 @@
 /**
  * Bzot - The useless HTTP server
- * main.c: Entry point, CLI option parsing, signal setup, and TCP accept/fork loop.
+ * main.c: Entry point, CLI option parsing, signal setup, privilege dropping,
+ *         and TCP/TLS accept/fork loop.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -20,12 +21,15 @@
 #include "lib/config.h"
 #include "lib/http.h"
 #include "lib/net.h"
+#include "lib/tls.h"
 #include "lib/version.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -132,14 +136,44 @@ static bool setup_signals(void) {
   return true;
 }
 
+/*
+ * Drops root privileges to the given unprivileged user after bind() and TLS
+ * key loading. Supplementary groups and GID must be dropped before UID because
+ * once root UID is surrendered, group-changing syscalls are no longer permitted.
+ */
+static bool drop_privileges(const char *username) {
+  struct passwd *pw = getpwnam(username);
+  if (pw == NULL) {
+    fprintf(stderr, "Unknown user '%s'\n", username);
+    return false;
+  }
+  if (initgroups(username, pw->pw_gid) != 0) {
+    fprintf(stderr, "initgroups('%s') failed: %s\n", username, strerror(errno));
+    return false;
+  }
+  if (setgid(pw->pw_gid) != 0) {
+    fprintf(stderr, "setgid(%u) failed: %s\n", (unsigned)pw->pw_gid, strerror(errno));
+    return false;
+  }
+  if (setuid(pw->pw_uid) != 0) {
+    fprintf(stderr, "setuid(%u) failed: %s\n", (unsigned)pw->pw_uid, strerror(errno));
+    return false;
+  }
+  return true;
+}
+
 /* Prints command-line usage information to stderr. */
 static void print_usage(const char *prog) {
   fprintf(stderr,
-          "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] [-v] [-h]\n"
+          "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
+          "[-c cert.pem -k key.pem] [-u user] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
           "  -s server_id  Server header value, or \"\" to disable (default: %s)\n"
+          "  -c cert.pem   TLS certificate chain file in PEM format (enables HTTPS)\n"
+          "  -k key.pem    TLS private key file in PEM format (required with -c)\n"
+          "  -u user       Drop privileges to this user after binding socket\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -156,29 +190,33 @@ static void access_log(int status, const char *method, const char *path) {
 }
 
 /*
- * Handles a single client connection: applies I/O timeouts, reads HTTP request
- * headers up to MAX_REQUEST_SIZE, rejects oversized headers with 431 (draining
- * buffered input after SHUT_WR to avoid TCP RST), parses the request, resolves
- * the target path safely inside docroot_real, and serves the static file or error.
+ * Handles a single client connection: applies I/O timeouts, runs the TLS
+ * handshake if enabled, reads HTTP request headers up to MAX_REQUEST_SIZE,
+ * rejects oversized headers with 431, parses the request, resolves the target
+ * path safely inside docroot_real, and serves the static file or error.
  */
 static void handle_connection(int sockfd,
                               const char *docroot_real,
-                              const char *server_header) {
+                              const char *server_header,
+                              tls_ctx_t *tls_ctx) {
+  net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
+
+  net_conn_t conn = {.fd = sockfd, .tls = NULL};
+  if (tls_ctx != NULL) {
+    conn.tls = tls_accept(tls_ctx, sockfd);
+    if (conn.tls == NULL) {
+      close(sockfd);
+      return;
+    }
+  }
+
   char buffer[MAX_REQUEST_SIZE + 1];
   size_t total_read = 0;
   bool headers_complete = false;
 
-  net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
-
   while (total_read < MAX_REQUEST_SIZE) {
-    ssize_t n = read(sockfd, buffer + total_read, MAX_REQUEST_SIZE - total_read);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
-    }
-    if (n == 0) {
+    ssize_t n = net_conn_read(&conn, buffer + total_read, MAX_REQUEST_SIZE - total_read);
+    if (n <= 0) {
       break;
     }
 
@@ -193,29 +231,31 @@ static void handle_connection(int sockfd,
 
   if (!headers_complete) {
     if (total_read == MAX_REQUEST_SIZE) {
-      http_send_error(sockfd, 431, NULL, false, server_header);
+      http_send_error(&conn, 431, NULL, false, server_header);
       access_log(431, NULL, NULL);
-      shutdown(sockfd, SHUT_WR);
-      char drain[1024];
-      size_t drained = 0;
-      while (drained < MAX_DRAIN_BYTES) {
-        ssize_t r = recv(sockfd, drain, sizeof(drain), MSG_DONTWAIT);
-        if (r <= 0) {
-          break;
+      if (conn.tls == NULL) {
+        shutdown(sockfd, SHUT_WR);
+        char drain[1024];
+        size_t drained = 0;
+        while (drained < MAX_DRAIN_BYTES) {
+          ssize_t r = recv(sockfd, drain, sizeof(drain), MSG_DONTWAIT);
+          if (r <= 0) {
+            break;
+          }
+          drained += (size_t)r;
         }
-        drained += (size_t)r;
       }
     }
-    close(sockfd);
+    net_conn_close(&conn);
     return;
   }
 
   http_request_t req;
   int parse_err = http_parse_request(buffer, &req);
   if (parse_err != 0) {
-    http_send_error(sockfd, parse_err, NULL, false, server_header);
+    http_send_error(&conn, parse_err, NULL, false, server_header);
     access_log(parse_err, NULL, NULL);
-    close(sockfd);
+    net_conn_close(&conn);
     return;
   }
 
@@ -228,22 +268,22 @@ static void handle_connection(int sockfd,
   if (status == 301 && needs_redirect) {
     char location[HTTP_MAX_PATH + 2];
     snprintf(location, sizeof(location), "%s/", req.path);
-    http_send_redirect(sockfd, location, server_header);
+    http_send_redirect(&conn, location, server_header);
   } else if (status == 200) {
-    status = http_serve_file(sockfd, resolved_path, &req, server_header);
+    status = http_serve_file(&conn, resolved_path, &req, server_header);
   } else {
-    http_send_error(sockfd, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
+    http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
   }
 
   access_log(status, method_str, req.path);
-  close(sockfd);
+  net_conn_close(&conn);
 }
 
 int main(int argc, char **argv) {
   bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:u:vh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -270,8 +310,17 @@ int main(int argc, char **argv) {
           cfg.server_identity = optarg;
         }
         break;
+      case 'c':
+        cfg.tls_cert = optarg;
+        break;
+      case 'k':
+        cfg.tls_key = optarg;
+        break;
+      case 'u':
+        cfg.user = optarg;
+        break;
       case 'v':
-        printf("bzot %s\n", BZOT_VERSION);
+        printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
         return EXIT_SUCCESS;
       case 'h':
         print_usage(argv[0]);
@@ -280,6 +329,11 @@ int main(int argc, char **argv) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
+  }
+
+  if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
+    fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
+    return EXIT_FAILURE;
   }
 
   const char *server_header = cfg.send_server_header ? cfg.server_identity : NULL;
@@ -295,14 +349,28 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
+  /*
+   * Load TLS cert & private key before dropping privileges, since private keys
+   * are often mode 0600 owned by root.
+   */
+  tls_ctx_t *tls_ctx = NULL;
+  if (cfg.tls_cert != NULL) {
+    tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key);
+    if (tls_ctx == NULL) {
+      return EXIT_FAILURE;
+    }
+  }
+
   if (!setup_signals()) {
     fprintf(stderr, "Failed to setup signal handlers: %s\n", strerror(errno));
+    tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
   int server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_sockfd == -1) {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
+    tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
@@ -318,22 +386,37 @@ int main(int argc, char **argv) {
   if (inet_pton(AF_INET, cfg.bind_addr, &server.sin_addr) != 1) {
     fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
     close(server_sockfd);
+    tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
   if (bind(server_sockfd, (struct sockaddr *)&server, sizeof(server)) == -1) {
     fprintf(stderr, "Bind failed on %s:%d: %s\n", cfg.bind_addr, cfg.port, strerror(errno));
     close(server_sockfd);
+    tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
   if (listen(server_sockfd, LISTEN_BACKLOG) == -1) {
     fprintf(stderr, "Listen failed on endpoint socket: %s\n", strerror(errno));
     close(server_sockfd);
+    tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
-  printf("bzot %s serving %s on %s:%d...\n", BZOT_VERSION, docroot_real, cfg.bind_addr, cfg.port);
+  /* Drop root privileges after privileged bind() and TLS key loading */
+  if (cfg.user != NULL && !drop_privileges(cfg.user)) {
+    close(server_sockfd);
+    tls_shutdown(tls_ctx);
+    return EXIT_FAILURE;
+  }
+
+  printf("bzot %s serving %s on %s://%s:%d...\n",
+         BZOT_VERSION,
+         docroot_real,
+         tls_ctx ? "https" : "http",
+         cfg.bind_addr,
+         cfg.port);
   fflush(stdout);
 
   while (running) {
@@ -358,8 +441,11 @@ int main(int argc, char **argv) {
 
     if (active_workers >= MAX_WORKERS) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
-      net_set_timeouts(client_sockfd, 2);
-      http_send_error(client_sockfd, 503, NULL, false, server_header);
+      if (tls_ctx == NULL) {
+        net_conn_t busy_conn = {.fd = client_sockfd, .tls = NULL};
+        net_set_timeouts(client_sockfd, 2);
+        http_send_error(&busy_conn, 503, NULL, false, server_header);
+      }
       close(client_sockfd);
       continue;
     }
@@ -375,7 +461,7 @@ int main(int argc, char **argv) {
     if (child_pid == 0) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
       close(server_sockfd);
-      handle_connection(client_sockfd, docroot_real, server_header);
+      handle_connection(client_sockfd, docroot_real, server_header, tls_ctx);
       _exit(0);
     } else {
       active_workers++;
@@ -383,11 +469,12 @@ int main(int argc, char **argv) {
       close(client_sockfd);
     }
 #else
-    handle_connection(client_sockfd, docroot_real, server_header);
+    handle_connection(client_sockfd, docroot_real, server_header, tls_ctx);
 #endif
   }
 
   close(server_sockfd);
+  tls_shutdown(tls_ctx);
   puts("bzot shutting down.");
   return EXIT_SUCCESS;
 }

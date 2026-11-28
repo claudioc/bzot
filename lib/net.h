@@ -1,6 +1,6 @@
 /**
  * Bzot - The useless HTTP server
- * lib/net.h: Low-level POSIX socket option, timeout, and full-write helpers.
+ * lib/net.h: Low-level POSIX socket option, timeout, and connection I/O helpers.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -20,9 +20,20 @@
 #ifndef BZOT_NET_H
 #define BZOT_NET_H
 
+#include "tls.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
+
+/*
+ * Unified client connection handle. When tls is NULL, I/O uses plain POSIX
+ * read()/write() on fd; otherwise I/O is encrypted via lib/tls.
+ */
+typedef struct {
+  int fd;
+  tls_conn_t *tls;
+} net_conn_t;
 
 /* Enables or disables a boolean SOL_SOCKET option on sockfd. */
 bool net_set_sock_opt(int sockfd, int option, bool enable);
@@ -35,5 +46,14 @@ bool net_set_timeouts(int sockfd, int seconds);
  * writes. Returns total bytes written, or -1 on error.
  */
 ssize_t net_write_all(int fd, const void *buf, size_t len);
+
+/* Reads up to len bytes from a plain or TLS connection, retrying on EINTR. */
+ssize_t net_conn_read(net_conn_t *conn, void *buf, size_t len);
+
+/* Writes all len bytes from buf to a plain or TLS connection. */
+ssize_t net_conn_write_all(net_conn_t *conn, const void *buf, size_t len);
+
+/* Closes a connection (sending TLS close_notify if encrypted) and its socket. */
+void net_conn_close(net_conn_t *conn);
 
 #endif /* BZOT_NET_H */
