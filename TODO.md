@@ -1,6 +1,6 @@
 # bzot TODO
 
-Roadmap to use `bzot` as a minimal HTTPS server for serving the static blog on a Hetzner VPS behind Cloudflare.
+Roadmap to use `bzot` as a minimal HTTPS server.
 
 ## Phase 1: Core Hardening & Bug Fixes (done)
 - [x] Fix buffer overflow, broken `realloc`, and unsigned `ssize_t` handling in `handle_connection`
@@ -36,6 +36,11 @@ Roadmap to use `bzot` as a minimal HTTPS server for serving the static blog on a
 - [x] `systemd` unit file and firewall guide in `README.md`
 - [x] HTTPS integration tests in `tests/test_server.py`
 
+## Phase 4: Replace nginx (Config, Virtual Hosts, Basic Auth & Reverse Proxy)
+- [ ] Simple config file (`bzot.conf`, overridden by CLI flags) supporting multiple virtual hosts (`Host:` routing), static docroots, `301` redirects (e.g. `cica.li` -> `claudio.cica.li`), and path-prefix rules
+- [ ] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header)
+- [ ] Reverse proxy (`proxy_pass`): forward HTTP requests/bodies to local upstreams with `X-Forwarded-For` / `X-Forwarded-Proto` and stream responses back
+- [ ] Optional SNI support in `lib/tls.c` if serving multiple unrelated domains with separate certificates
+
 ## Future Ideas (maybe)
-- [ ] Load `bzot_config_t` from a config file (overridden by CLI flags)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)
