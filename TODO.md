@@ -10,23 +10,20 @@ Roadmap to use `bzot` as a minimal HTTPS server for serving the static blog on a
 - [x] Client socket I/O timeouts (`SO_RCVTIMEO` / `SO_SNDTIMEO`)
 - [x] Cap concurrent worker processes (`MAX_WORKERS`, reply `503 Service Unavailable` when full)
 
-## Phase 2: Static File Serving (blog)
-- [ ] CLI flags: port (`-p`), document root (`-d`), optional bind address (`-b`)
-- [ ] HTTP/1.1 request line parsing (`GET` and `HEAD`; `405 Method Not Allowed` for other methods, `400 Bad Request` for malformed requests)
-- [ ] Strip query string and perform safe URL decoding (reject `%00` / null bytes)
-- [ ] Path traversal protection: resolve with `realpath()` and verify the target stays inside the canonical document root
-- [ ] Directory handling:
+## Phase 2: Static File Serving (done)
+- [x] CLI flags: port (`-p`), document root (`-d`), optional bind address (`-b`)
+- [x] HTTP/1.1 request line parsing (`GET` and `HEAD`; `405 Method Not Allowed` for other methods, `400 Bad Request` for malformed requests)
+- [x] Strip query string and perform safe URL decoding (reject `%00` / null bytes)
+- [x] Path traversal protection: resolve with `realpath()` and verify the target stays inside the canonical document root
+- [x] Directory handling:
   - `301 Moved Permanently` redirect from `/dir` to `/dir/`
   - Serve `index.html` automatically inside directories
-- [ ] Error responses: `404 Not Found` (serving `<docroot>/404.html` if present), `403`, `400`, `405`
-- [ ] MIME type map (`.html`, `.css`, `.js`, `.xml`, `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.ico`, `.woff2`, `.txt`)
-- [ ] Standard HTTP headers: `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, `Connection: close`
-- [ ] Support `If-Modified-Since` -> `304 Not Modified`
-- [ ] Stream files in chunks (avoid loading large files entirely into RAM)
-- [ ] Unit and integration tests for Phase 2:
-  - `200 OK` for files, `index.html`, `HEAD` (no body), MIME types, and chunked streaming
-  - `301 Moved Permanently` (directory without trailing slash) and `304 Not Modified` (`If-Modified-Since`)
-  - Error status codes: `400 Bad Request` (malformed request line, `%00`, invalid percent-encoding), `403 Forbidden` (path traversal, unreadable file), `404 Not Found` (default and custom `404.html`), `405 Method Not Allowed` (`POST`/`DELETE`)
+- [x] Error responses: `404 Not Found` (serving `<docroot>/404.html` if present), `403`, `400`, `405`
+- [x] MIME type map (`.html`, `.css`, `.js`, `.xml`, `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.ico`, `.woff2`, `.txt`)
+- [x] Standard HTTP headers: `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, `Connection: close`
+- [x] Support `If-Modified-Since` -> `304 Not Modified`
+- [x] Stream files in chunks (avoid loading large files entirely into RAM)
+- [x] Unit and integration tests for Phase 2 (`200`, `301`, `304`, `400`, `403`, `404`, `405`, `431`, `HEAD`, streaming)
 
 ## Phase 3: TLS (OpenSSL) & Hetzner Deployment
 - [ ] Dedicated `lib/tls.h` / `lib/tls.c` module:

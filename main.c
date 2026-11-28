@@ -1,6 +1,8 @@
 /**
- * Bzot – The useless http server
- * Copyright (C) 2018, Claudio Cicali <claudio.cicali@gmail.com>
+ * Bzot - The useless HTTP server
+ * main.c: Entry point, CLI option parsing, signal setup, and TCP accept/fork loop.
+ *
+ * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -14,26 +16,53 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
-*/
+ */
+#include "lib/config.h"
+#include "lib/http.h"
 #include "lib/net.h"
+#include "lib/version.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MY_PORT 8081
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+/* Kernel queue size for completed TCP handshakes waiting for accept() (classic SOMAXCONN). */
 #define LISTEN_BACKLOG 128
+
+/*
+ * Cap on concurrent forked worker processes. Each connection spawns a child
+ * process, so 64 prevents a flood from exhausting RAM/PIDs on a small VPS while
+ * easily handling a static blog behind Cloudflare.
+ */
 #define MAX_WORKERS 64
+
+/* 8 KiB cap on HTTP request headers (matches common Apache/nginx defaults). */
 #define MAX_REQUEST_SIZE 8192
+
+/*
+ * Max buffered unread bytes to drain (non-blocking) after SHUT_WR on 431.
+ * Closing a socket with unread data left in the kernel receive buffer triggers
+ * a TCP RST, which can discard the 431 response before the client reads it.
+ * 64 KiB covers typical oversized headers while bounding work against abuse.
+ */
+#define MAX_DRAIN_BYTES 65536
+
+/* Read/write timeout per client socket so stalled connections cannot hog workers. */
 #define IO_TIMEOUT_SEC 10
 
 // Using lldb on OSX, we can't debug child processes with VSC
@@ -103,12 +132,38 @@ static bool setup_signals(void) {
   return true;
 }
 
+/* Prints command-line usage information to stderr. */
+static void print_usage(const char *prog) {
+  fprintf(stderr,
+          "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] [-v] [-h]\n"
+          "  -p port       Port to listen on (default: %d)\n"
+          "  -d docroot    Directory to serve static files from (default: %s)\n"
+          "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
+          "  -s server_id  Server header value, or \"\" to disable (default: %s)\n"
+          "  -v            Print version and exit\n"
+          "  -h            Show this help message\n",
+          prog,
+          BZOT_DEFAULT_CONFIG.port,
+          BZOT_DEFAULT_CONFIG.docroot,
+          BZOT_DEFAULT_CONFIG.bind_addr,
+          BZOT_DEFAULT_CONFIG.server_identity);
+}
+
+/* Writes a single-line access log entry to stdout (suitable for journald). */
+static void access_log(int status, const char *method, const char *path) {
+  printf("%d %s %s\n", status, method ? method : "-", path ? path : "-");
+  fflush(stdout);
+}
+
 /*
  * Handles a single client connection: applies I/O timeouts, reads HTTP request
  * headers up to MAX_REQUEST_SIZE, rejects oversized headers with 431 (draining
- * buffered input after SHUT_WR to avoid TCP RST), and sends the HTTP response.
+ * buffered input after SHUT_WR to avoid TCP RST), parses the request, resolves
+ * the target path safely inside docroot_real, and serves the static file or error.
  */
-static void handle_connection(int sockfd) {
+static void handle_connection(int sockfd,
+                              const char *docroot_real,
+                              const char *server_header) {
   char buffer[MAX_REQUEST_SIZE + 1];
   size_t total_read = 0;
   bool headers_complete = false;
@@ -121,11 +176,9 @@ static void handle_connection(int sockfd) {
       if (errno == EINTR) {
         continue;
       }
-      // Timeout (EAGAIN/EWOULDBLOCK) or connection error
       break;
     }
     if (n == 0) {
-      // Client closed connection before completing headers
       break;
     }
 
@@ -140,16 +193,12 @@ static void handle_connection(int sockfd) {
 
   if (!headers_complete) {
     if (total_read == MAX_REQUEST_SIZE) {
-      const char *too_large =
-          "HTTP/1.1 431 Request Header Fields Too Large\r\n"
-          "Connection: close\r\n"
-          "Content-Length: 0\r\n"
-          "\r\n";
-      net_write_all(sockfd, too_large, strlen(too_large));
+      http_send_error(sockfd, 431, NULL, false, server_header);
+      access_log(431, NULL, NULL);
       shutdown(sockfd, SHUT_WR);
       char drain[1024];
       size_t drained = 0;
-      while (drained < 65536) {
+      while (drained < MAX_DRAIN_BYTES) {
         ssize_t r = recv(sockfd, drain, sizeof(drain), MSG_DONTWAIT);
         if (r <= 0) {
           break;
@@ -161,45 +210,97 @@ static void handle_connection(int sockfd) {
     return;
   }
 
-  fwrite(buffer, 1, total_read, stdout);
-  fflush(stdout);
-
-  const char *body = "Hello from bzot!\r\n";
-  char reply[256];
-  int reply_len = snprintf(
-      reply,
-      sizeof(reply),
-      "HTTP/1.1 200 OK\r\n"
-      "Content-Type: text/plain; charset=utf-8\r\n"
-      "Content-Length: %zu\r\n"
-      "Connection: close\r\n"
-      "\r\n"
-      "%s",
-      strlen(body),
-      body);
-
-  if (reply_len > 0 && (size_t)reply_len < sizeof(reply)) {
-    net_write_all(sockfd, reply, (size_t)reply_len);
+  http_request_t req;
+  int parse_err = http_parse_request(buffer, &req);
+  if (parse_err != 0) {
+    http_send_error(sockfd, parse_err, NULL, false, server_header);
+    access_log(parse_err, NULL, NULL);
+    close(sockfd);
+    return;
   }
 
+  const char *method_str = (req.method == HTTP_METHOD_HEAD) ? "HEAD" : "GET";
+  char resolved_path[PATH_MAX];
+  bool needs_redirect = false;
+  int status = http_resolve_path(
+      docroot_real, req.path, resolved_path, sizeof(resolved_path), &needs_redirect);
+
+  if (status == 301 && needs_redirect) {
+    char location[HTTP_MAX_PATH + 2];
+    snprintf(location, sizeof(location), "%s/", req.path);
+    http_send_redirect(sockfd, location, server_header);
+  } else if (status == 200) {
+    status = http_serve_file(sockfd, resolved_path, &req, server_header);
+  } else {
+    http_send_error(sockfd, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
+  }
+
+  access_log(status, method_str, req.path);
   close(sockfd);
 }
 
 int main(int argc, char **argv) {
-  int server_sockfd;
-  int client_sockfd;
-  struct sockaddr_in server;
-  struct sockaddr_in client;
+  bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
 
-  (void)argc;
-  (void)argv;
+  int opt;
+  while ((opt = getopt(argc, argv, "p:d:b:s:vh")) != -1) {
+    switch (opt) {
+      case 'p': {
+        char *end = NULL;
+        long val = strtol(optarg, &end, 10);
+        if (end == optarg || *end != '\0' || val < 1 || val > 65535) {
+          fprintf(stderr, "Invalid port: %s\n", optarg);
+          return EXIT_FAILURE;
+        }
+        cfg.port = (int)val;
+        break;
+      }
+      case 'd':
+        cfg.docroot = optarg;
+        break;
+      case 'b':
+        cfg.bind_addr = optarg;
+        break;
+      case 's':
+        if (optarg[0] == '\0') {
+          cfg.send_server_header = false;
+          cfg.server_identity = NULL;
+        } else {
+          cfg.send_server_header = true;
+          cfg.server_identity = optarg;
+        }
+        break;
+      case 'v':
+        printf("bzot %s\n", BZOT_VERSION);
+        return EXIT_SUCCESS;
+      case 'h':
+        print_usage(argv[0]);
+        return EXIT_SUCCESS;
+      default:
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+  }
+
+  const char *server_header = cfg.send_server_header ? cfg.server_identity : NULL;
+
+  char docroot_real[PATH_MAX];
+  if (realpath(cfg.docroot, docroot_real) == NULL) {
+    fprintf(stderr, "Invalid docroot '%s': %s\n", cfg.docroot, strerror(errno));
+    return EXIT_FAILURE;
+  }
+  struct stat root_st;
+  if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
+    fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
+    return EXIT_FAILURE;
+  }
 
   if (!setup_signals()) {
     fprintf(stderr, "Failed to setup signal handlers: %s\n", strerror(errno));
     return EXIT_FAILURE;
   }
 
-  server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  int server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_sockfd == -1) {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
     return EXIT_FAILURE;
@@ -210,13 +311,18 @@ int main(int argc, char **argv) {
   net_set_sock_opt(server_sockfd, SO_REUSEPORT, true);
 #endif
 
+  struct sockaddr_in server;
   memset(&server, 0, sizeof(server));
   server.sin_family = AF_INET;
-  server.sin_addr.s_addr = INADDR_ANY;
-  server.sin_port = htons(MY_PORT);
+  server.sin_port = htons((uint16_t)cfg.port);
+  if (inet_pton(AF_INET, cfg.bind_addr, &server.sin_addr) != 1) {
+    fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
+    close(server_sockfd);
+    return EXIT_FAILURE;
+  }
 
   if (bind(server_sockfd, (struct sockaddr *)&server, sizeof(server)) == -1) {
-    fprintf(stderr, "Bind failed on endpoint socket: %s\n", strerror(errno));
+    fprintf(stderr, "Bind failed on %s:%d: %s\n", cfg.bind_addr, cfg.port, strerror(errno));
     close(server_sockfd);
     return EXIT_FAILURE;
   }
@@ -227,14 +333,15 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
-  printf("bzot listening on port %d...\n", MY_PORT);
+  printf("bzot %s serving %s on %s:%d...\n", BZOT_VERSION, docroot_real, cfg.bind_addr, cfg.port);
   fflush(stdout);
 
   while (running) {
+    struct sockaddr_in client;
     socklen_t client_len = sizeof(client);
     memset(&client, 0, sizeof(client));
 
-    client_sockfd = accept(server_sockfd, (struct sockaddr *)&client, &client_len);
+    int client_sockfd = accept(server_sockfd, (struct sockaddr *)&client, &client_len);
     if (client_sockfd == -1) {
       if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK) {
         continue;
@@ -251,13 +358,8 @@ int main(int argc, char **argv) {
 
     if (active_workers >= MAX_WORKERS) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
-      const char *busy =
-          "HTTP/1.1 503 Service Unavailable\r\n"
-          "Connection: close\r\n"
-          "Content-Length: 0\r\n"
-          "\r\n";
       net_set_timeouts(client_sockfd, 2);
-      net_write_all(client_sockfd, busy, strlen(busy));
+      http_send_error(client_sockfd, 503, NULL, false, server_header);
       close(client_sockfd);
       continue;
     }
@@ -273,7 +375,7 @@ int main(int argc, char **argv) {
     if (child_pid == 0) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
       close(server_sockfd);
-      handle_connection(client_sockfd);
+      handle_connection(client_sockfd, docroot_real, server_header);
       _exit(0);
     } else {
       active_workers++;
@@ -281,7 +383,7 @@ int main(int argc, char **argv) {
       close(client_sockfd);
     }
 #else
-    handle_connection(client_sockfd);
+    handle_connection(client_sockfd, docroot_real, server_header);
 #endif
   }
 

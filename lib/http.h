@@ -1,0 +1,103 @@
+/**
+ * Bzot - The useless HTTP server
+ * lib/http.h: Public API for HTTP/1.1 parsing, path resolution, and static file serving.
+ *
+ * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+#ifndef BZOT_HTTP_H
+#define BZOT_HTTP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <time.h>
+
+#define HTTP_MAX_PATH 2048
+#define HTTP_MAX_DATE 128
+
+typedef enum {
+  HTTP_METHOD_GET,
+  HTTP_METHOD_HEAD,
+  HTTP_METHOD_OTHER
+} http_method_t;
+
+typedef struct {
+  http_method_t method;
+  char path[HTTP_MAX_PATH];
+  char if_modified_since[HTTP_MAX_DATE];
+} http_request_t;
+
+/*
+ * Decodes percent-encoded sequences in src into dst.
+ * Rejects malformed % sequences, null bytes (%00), and overflows.
+ * Returns 0 on success, -1 on invalid input.
+ */
+int http_url_decode(const char *src, char *dst, size_t dst_size);
+
+/*
+ * Parses an HTTP/1.x request buffer (up to CRLFCRLF) into req.
+ * Strips query strings/fragments, URL-decodes the target path, and extracts
+ * If-Modified-Since if present. Returns 0 on success, or an HTTP error status
+ * code (400 or 405).
+ */
+int http_parse_request(const char *raw, http_request_t *req);
+
+/* Returns the Content-Type header value for a given file path based on extension. */
+const char *http_mime_type(const char *path);
+
+/* Formats a UNIX timestamp as an HTTP IMF-fixdate (GMT) string. */
+bool http_format_date(time_t t, char *buf, size_t buf_size);
+
+/* Parses an HTTP IMF-fixdate (GMT) string into a UNIX timestamp. */
+bool http_parse_date(const char *date_str, time_t *out);
+
+/*
+ * Safely resolves req_path under canonical docroot_real.
+ * Blocks path traversal and symlinks escaping docroot_real (403), detects
+ * directories missing a trailing slash (301 with *needs_redirect = true),
+ * resolves directory indexes to index.html, and verifies readability.
+ * Returns 200 on a servable regular file, 301 for redirect, or 400/403/404.
+ */
+int http_resolve_path(const char *docroot_real,
+                      const char *req_path,
+                      char *out_path,
+                      size_t out_size,
+                      bool *needs_redirect);
+
+/*
+ * Sends an HTTP error response (serving <docroot_real>/404.html on 404 if
+ * present). Includes a Server header when server_header is non-NULL.
+ */
+void http_send_error(int sockfd,
+                     int status,
+                     const char *docroot_real,
+                     bool is_head,
+                     const char *server_header);
+
+/* Sends a 301 Moved Permanently redirect to the given Location. */
+void http_send_redirect(int sockfd, const char *location, const char *server_header);
+
+/*
+ * Serves a resolved regular file over sockfd, handling If-Modified-Since (304),
+ * HEAD requests (headers only), and chunked streaming for GET requests.
+ * Includes a Server header when server_header is non-NULL.
+ * Returns the HTTP status code sent (200, 304, 403, or 404).
+ */
+int http_serve_file(int sockfd,
+                    const char *file_path,
+                    const http_request_t *req,
+                    const char *server_header);
+
+#endif /* BZOT_HTTP_H */

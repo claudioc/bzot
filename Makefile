@@ -4,11 +4,11 @@
 CC := gcc
 CFLAGS := -Wall -Wextra -g
 PROG := bzot
-SRCS := main.c lib/net.c
+SRCS := main.c lib/net.c lib/http.c
 OBJS := $(SRCS:.c=.o)
 
 UNIT_TEST := tests/test_unit
-UNIT_SRCS := tests/test_unit.c lib/net.c
+UNIT_SRCS := tests/test_unit.c lib/net.c lib/http.c
 
 $(PROG): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^

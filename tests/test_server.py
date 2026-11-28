@@ -1,8 +1,27 @@
+# Bzot - The useless HTTP server
+# tests/test_server.py: End-to-end TCP/HTTP integration tests for the bzot binary.
+#
+# Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 import concurrent.futures
 import os
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -10,7 +29,13 @@ import unittest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BZOT_BIN = os.path.join(REPO_ROOT, "bzot")
 HOST = "127.0.0.1"
-PORT = 8081
+
+
+# Finds an unused local TCP port for the test server instance.
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return s.getsockname()[1]
 
 
 # Reads from a socket until the peer closes the connection and returns all bytes.
@@ -24,12 +49,47 @@ def recv_all(sock: socket.socket) -> bytes:
     return b"".join(chunks)
 
 
+# Splits a raw HTTP response into (status_line, headers_dict_lowercased, body).
+def parse_response(raw: bytes) -> tuple[str, dict[str, str], bytes]:
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status_line = lines[0]
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status_line, headers, body
+
+
 class BzotIntegrationTest(unittest.TestCase):
-    # Starts the bzot server process and waits until it accepts TCP connections.
+    # Creates a temporary document root, starts bzot, and waits until it accepts connections.
     @classmethod
     def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = cls.tmpdir.name
+        cls.port = find_free_port()
+
+        with open(os.path.join(cls.docroot, "index.html"), "wb") as f:
+            f.write(b"<h1>Hello from bzot blog!</h1>\n")
+        with open(os.path.join(cls.docroot, "style.css"), "wb") as f:
+            f.write(b"body { color: #111; }\n")
+
+        os.makedirs(os.path.join(cls.docroot, "posts"))
+        with open(os.path.join(cls.docroot, "posts", "index.html"), "wb") as f:
+            f.write(b"<h1>Posts</h1>\n")
+
+        cls.large_payload = bytes(i % 256 for i in range(100 * 1024))
+        with open(os.path.join(cls.docroot, "large.bin"), "wb") as f:
+            f.write(cls.large_payload)
+
+        cls.unreadable_path = os.path.join(cls.docroot, "secret.txt")
+        with open(cls.unreadable_path, "wb") as f:
+            f.write(b"top secret")
+        os.chmod(cls.unreadable_path, 0)
+
         cls.proc = subprocess.Popen(
-            [BZOT_BIN],
+            [BZOT_BIN, "-p", str(cls.port), "-b", HOST, "-d", cls.docroot],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -40,7 +100,7 @@ class BzotIntegrationTest(unittest.TestCase):
                 out, err = cls.proc.communicate()
                 raise RuntimeError(f"bzot exited early ({cls.proc.returncode}): {out} {err}")
             try:
-                with socket.create_connection((HOST, PORT), timeout=0.2):
+                with socket.create_connection((HOST, cls.port), timeout=0.2):
                     return
             except ConnectionRefusedError:
                 time.sleep(0.05)
@@ -52,62 +112,222 @@ class BzotIntegrationTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.proc.send_signal(signal.SIGTERM)
         out, err = cls.proc.communicate(timeout=3)
+        os.chmod(cls.unreadable_path, 0o644)
+        cls.tmpdir.cleanup()
         if cls.proc.returncode != 0:
             raise AssertionError(
                 f"Expected clean shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
             )
 
-    # Testing whether a standard GET request returns 200 OK with expected HTTP/1.1 headers and body.
-    def test_basic_get(self) -> None:
-        with socket.create_connection((HOST, PORT), timeout=2) as sock:
-            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            resp = recv_all(sock)
+    def send_raw(self, payload: bytes) -> bytes:
+        with socket.create_connection((HOST, self.port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
 
-        self.assertIn(b"HTTP/1.1 200 OK\r\n", resp)
-        self.assertIn(b"Content-Type: text/plain; charset=utf-8\r\n", resp)
-        self.assertIn(b"Content-Length: 18\r\n", resp)
-        self.assertIn(b"Connection: close\r\n", resp)
-        self.assertTrue(resp.endswith(b"\r\n\r\nHello from bzot!\r\n"))
+    # Testing whether GET / serves index.html with proper HTML MIME type and caching headers.
+    def test_get_root_index(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["server"], "bzot/0.2.0")
+        self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+        self.assertEqual(headers["content-length"], str(len(body)))
+        self.assertEqual(headers["connection"], "close")
+        self.assertIn("last-modified", headers)
+        self.assertIn("cache-control", headers)
+        self.assertEqual(body, b"<h1>Hello from bzot blog!</h1>\n")
+
+    # Testing whether static assets receive the expected MIME type and query strings are ignored.
+    def test_get_css_with_query_string(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"GET /style.css?v=123 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["content-type"], "text/css; charset=utf-8")
+        self.assertEqual(body, b"body { color: #111; }\n")
+
+    # Testing whether large files are streamed completely and accurately across multiple chunks.
+    def test_large_file_streaming(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["content-type"], "application/octet-stream")
+        self.assertEqual(headers["content-length"], str(len(self.large_payload)))
+        self.assertEqual(body, self.large_payload)
+
+    # Testing whether HEAD returns 200 OK with Content-Length and an empty response body.
+    def test_head_request_has_no_body(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"HEAD /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers["content-length"], str(len(b"<h1>Hello from bzot blog!</h1>\n")))
+        self.assertEqual(body, b"")
+
+    # Testing whether requesting a directory without a trailing slash returns 301 to /dir/.
+    def test_directory_redirect_and_index(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"GET /posts HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(headers["location"], "/posts/")
+        self.assertEqual(body, b"")
+
+        status2, _, body2 = parse_response(
+            self.send_raw(b"GET /posts/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status2, "HTTP/1.1 200 OK")
+        self.assertEqual(body2, b"<h1>Posts</h1>\n")
+
+    # Testing whether If-Modified-Since matching Last-Modified returns 304 Not Modified.
+    def test_if_modified_since_returns_304(self) -> None:
+        _, headers, _ = parse_response(
+            self.send_raw(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        last_mod = headers["last-modified"].encode("ascii")
+        status, _, body = parse_response(
+            self.send_raw(
+                b"GET /index.html HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"If-Modified-Since: " + last_mod + b"\r\n\r\n"
+            )
+        )
+        self.assertEqual(status, "HTTP/1.1 304 Not Modified")
+        self.assertEqual(body, b"")
+
+    # Testing whether malformed requests, null bytes, and bad percent-encoding return 400 Bad Request.
+    def test_bad_requests_return_400(self) -> None:
+        for req in [
+            b"BADREQUEST\r\n\r\n",
+            b"GET /bad%00path HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /bad%ZZpath HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET no-leading-slash HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ]:
+            status, _, _ = parse_response(self.send_raw(req))
+            self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+    # Testing whether path traversal attempts and unreadable files return 403 Forbidden.
+    def test_forbidden_paths_return_403(self) -> None:
+        for path in [b"/../../etc/passwd", b"/../does-not-exist"]:
+            status, _, _ = parse_response(
+                self.send_raw(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(status, "HTTP/1.1 403 Forbidden")
+
+        if os.geteuid() != 0:
+            status, _, _ = parse_response(
+                self.send_raw(b"GET /secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(status, "HTTP/1.1 403 Forbidden")
+
+    # Testing whether missing files return 404 Not Found and serve custom 404.html when present.
+    def test_not_found_default_and_custom_404(self) -> None:
+        status, headers, _ = parse_response(
+            self.send_raw(b"GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 404 Not Found")
+        self.assertEqual(headers["content-type"], "text/plain; charset=utf-8")
+
+        custom_404 = os.path.join(self.docroot, "404.html")
+        try:
+            with open(custom_404, "wb") as f:
+                f.write(b"<h1>Custom 404</h1>\n")
+            status2, headers2, body2 = parse_response(
+                self.send_raw(b"GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(status2, "HTTP/1.1 404 Not Found")
+            self.assertEqual(headers2["content-type"], "text/html; charset=utf-8")
+            self.assertEqual(body2, b"<h1>Custom 404</h1>\n")
+        finally:
+            if os.path.exists(custom_404):
+                os.unlink(custom_404)
+
+    # Testing whether unsupported HTTP methods return 405 Method Not Allowed with Allow header.
+    def test_unsupported_methods_return_405(self) -> None:
+        for method in [b"POST", b"DELETE", b"PUT"]:
+            status, headers, _ = parse_response(
+                self.send_raw(method + b" /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(status, "HTTP/1.1 405 Method Not Allowed")
+            self.assertEqual(headers["allow"], "GET, HEAD")
 
     # Testing whether a request split across multiple TCP segments is reassembled until CRLFCRLF.
     def test_split_request_headers(self) -> None:
-        with socket.create_connection((HOST, PORT), timeout=2) as sock:
+        with socket.create_connection((HOST, self.port), timeout=2) as sock:
             sock.sendall(b"GET / HTTP/1.1\r\n")
             time.sleep(0.05)
             sock.sendall(b"Host: localhost\r\n")
             time.sleep(0.05)
             sock.sendall(b"\r\n")
-            resp = recv_all(sock)
+            status, _, _ = parse_response(recv_all(sock))
 
-        self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(status, "HTTP/1.1 200 OK")
 
     # Testing whether request headers exceeding MAX_REQUEST_SIZE are rejected cleanly with 431.
     def test_oversized_headers_return_431(self) -> None:
         big_request = b"GET / HTTP/1.1\r\nX-Big: " + (b"A" * 9000) + b"\r\n\r\n"
-        with socket.create_connection((HOST, PORT), timeout=2) as sock:
-            sock.sendall(big_request)
-            resp = recv_all(sock)
-
-        self.assertTrue(resp.startswith(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"))
+        status, _, _ = parse_response(self.send_raw(big_request))
+        self.assertEqual(status, "HTTP/1.1 431 Request Header Fields Too Large")
 
     # Testing whether a client disconnecting mid-request leaves the server healthy for subsequent requests.
     def test_early_disconnect_does_not_crash_server(self) -> None:
-        with socket.create_connection((HOST, PORT), timeout=2) as sock:
+        with socket.create_connection((HOST, self.port), timeout=2) as sock:
             sock.sendall(b"GET / HTTP/1.1\r\n")
-        self.test_basic_get()
+        self.test_get_root_index()
 
     # Testing whether multiple concurrent connections are all served with 200 OK.
     def test_concurrent_requests(self) -> None:
-        def fetch(_: int) -> bytes:
-            with socket.create_connection((HOST, PORT), timeout=2) as sock:
-                sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                return recv_all(sock)
+        def fetch(_: int) -> str:
+            status, _, _ = parse_response(
+                self.send_raw(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            return status
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             results = list(pool.map(fetch, range(10)))
 
-        for resp in results:
-            self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"))
+        for status in results:
+            self.assertEqual(status, "HTTP/1.1 200 OK")
+
+    # Testing whether -v prints the version string and exits cleanly with code 0.
+    def test_version_flag(self) -> None:
+        res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "bzot 0.2.0")
+
+    # Testing whether -s spoofs the Server header or omits it when given an empty string.
+    def test_server_header_override_and_disable(self) -> None:
+        for flag_val, expected in [("Apache/1.3.37", "Apache/1.3.37"), ("", None)]:
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", self.docroot, "-s", flag_val],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection((HOST, port), timeout=0.2) as sock:
+                            sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                            status, headers, _ = parse_response(recv_all(sock))
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+                else:
+                    self.fail("Timed out waiting for bzot instance")
+
+                self.assertEqual(status, "HTTP/1.1 200 OK")
+                if expected is None:
+                    self.assertNotIn("server", headers)
+                else:
+                    self.assertEqual(headers.get("server"), expected)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=3)
 
 
 if __name__ == "__main__":
