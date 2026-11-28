@@ -82,6 +82,13 @@ Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
 - Sets `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
 - Streams files in 16 KiB chunks over plain TCP or TLS.
 
+To install or uninstall system-wide (defaults to `/usr/local/bin/bzot`, override with `PREFIX=...`):
+
+```sh
+sudo make install
+sudo make uninstall
+```
+
 To remove build artifacts:
 
 ```sh

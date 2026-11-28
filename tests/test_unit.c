@@ -198,26 +198,28 @@ static void test_resolve_path(void) {
   char root_real[PATH_MAX];
   assert(realpath(tmpdir, root_real) != NULL);
 
-  char path[PATH_MAX];
-  snprintf(path, sizeof(path), "%s/index.html", root_real);
+  char path[PATH_MAX + 32];
+  assert((size_t)snprintf(path, sizeof(path), "%s/index.html", root_real) < sizeof(path));
   FILE *f = fopen(path, "w");
   assert(f != NULL);
   fputs("<h1>hi</h1>", f);
   fclose(f);
 
-  char subdir[PATH_MAX];
-  snprintf(subdir, sizeof(subdir), "%s/blog", root_real);
+  char subdir[PATH_MAX + 32];
+  assert((size_t)snprintf(subdir, sizeof(subdir), "%s/blog", root_real) < sizeof(subdir));
   assert(mkdir(subdir, 0755) == 0);
 
-  char subindex[PATH_MAX];
-  snprintf(subindex, sizeof(subindex), "%s/blog/index.html", root_real);
+  char subindex[PATH_MAX + 32];
+  assert((size_t)snprintf(subindex, sizeof(subindex), "%s/blog/index.html", root_real) <
+         sizeof(subindex));
   f = fopen(subindex, "w");
   assert(f != NULL);
   fputs("<h1>blog</h1>", f);
   fclose(f);
 
-  char escape_link[PATH_MAX];
-  snprintf(escape_link, sizeof(escape_link), "%s/escape", root_real);
+  char escape_link[PATH_MAX + 32];
+  assert((size_t)snprintf(escape_link, sizeof(escape_link), "%s/escape", root_real) <
+         sizeof(escape_link));
   assert(symlink("/etc/hosts", escape_link) == 0);
 
   char resolved[PATH_MAX];

@@ -39,7 +39,17 @@ $(PROG): $(OBJS)
 $(UNIT_TEST): $(UNIT_SRCS)
 	$(CC) $(CFLAGS) -I. -o $@ $^ $(LDFLAGS)
 
-.PHONY: test clean
+PREFIX ?= /usr/local
+BINDIR := $(PREFIX)/bin
+
+.PHONY: install uninstall test clean
+
+install: $(PROG)
+	install -d $(DESTDIR)$(BINDIR)
+	install -m 755 $(PROG) $(DESTDIR)$(BINDIR)/$(PROG)
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/$(PROG)
 
 test: $(PROG) $(UNIT_TEST)
 	./$(UNIT_TEST)
