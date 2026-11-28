@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -420,6 +421,16 @@ int main(int argc, char **argv) {
   fflush(stdout);
 
   while (running) {
+    /*
+     * Poll with a short timeout before accept() so a SIGTERM arriving between
+     * the while(running) check and accept() cannot leave the server blocked.
+     */
+    struct pollfd pfd = {.fd = server_sockfd, .events = POLLIN};
+    int ready = poll(&pfd, 1, 200);
+    if (ready <= 0) {
+      continue;
+    }
+
     struct sockaddr_in client;
     socklen_t client_len = sizeof(client);
     memset(&client, 0, sizeof(client));

@@ -421,7 +421,13 @@ class BzotTlsIntegrationTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.proc.send_signal(signal.SIGTERM)
-        out, err = cls.proc.communicate(timeout=3)
+        try:
+            out, err = cls.proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+            cls.proc.communicate()
+            cls.tmpdir.cleanup()
+            raise
         cls.tmpdir.cleanup()
         if cls.proc.returncode != 0:
             raise AssertionError(

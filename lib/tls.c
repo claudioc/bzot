@@ -152,6 +152,7 @@ ssize_t tls_read(tls_conn_t *conn, void *buf, size_t len) {
   int chunk = (len > (size_t)INT_MAX) ? INT_MAX : (int)len;
 
   for (;;) {
+    errno = 0;
     int n = SSL_read(conn->ssl, buf, chunk);
     if (n > 0) {
       return (ssize_t)n;
@@ -178,6 +179,7 @@ ssize_t tls_write_all(tls_conn_t *conn, const void *buf, size_t len) {
   while (written < len) {
     size_t remaining = len - written;
     int chunk = (remaining > (size_t)INT_MAX) ? INT_MAX : (int)remaining;
+    errno = 0;
     int n = SSL_write(conn->ssl, p + written, chunk);
     if (n > 0) {
       written += (size_t)n;
