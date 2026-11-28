@@ -13,9 +13,32 @@ But what can I do? A network server, of course. And why HTTP? Well, because…
 - Can be quite complicated, addressing all those weird edge cases right?
 - It's an incremental effort (start from HTTP, add HTTPS, then HTTP/2…)
 
+## Build and Run
+
+```sh
+make
+./bzot
+```
+
+By default `bzot` listens on port `8081`. Stop it cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
+
+To remove build artifacts:
+
+```sh
+make clean
+```
+
+## Running Tests
+
+The test suite includes C unit tests (`tests/test_unit.c`) and Python integration tests (`tests/test_server.py`, using only the Python 3 standard library):
+
+```sh
+make test
+```
+
 ## Goals
 
-None. Just write some C and have fun parsing headers and read cconfiguration files.
+None. Just write some C and have fun parsing headers and read configuration files.
 
 I will probably stop once I feel the need of `automake/autoconf`.
 
@@ -23,7 +46,7 @@ Also[segmentation fault]
 
 ## Status
 
-- [x] Learn how to compile and debug C in macOs
+- [x] Learn how to compile and debug C in macOS
 - [x] "Hello world!"
 - [x] Basic networking
 - [x] I have a server, and I can connect to it
@@ -31,4 +54,6 @@ Also[segmentation fault]
 - [x] Blocking or not blocking? Blocking with fork
 - [x] Read the HTTP request
 - [x] Reply "Hello from Bzot" to the browser
-- [ ] Parse the HTTP request
+- [x] Core hardening (bounded headers, signal handling, I/O timeouts, worker cap)
+- [x] Unit and integration test suite
+- [ ] Parse the HTTP request and serve static files (see [TODO.md](TODO.md))

@@ -1,4 +1,6 @@
 bzot
+tests/test_unit
+tests/__pycache__/
 
 # Prerequisites
 *.d

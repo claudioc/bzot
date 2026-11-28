@@ -2,15 +2,28 @@
 # Bzot's Makefile
 ########################
 CC := gcc
-CFILES := main.c
-PROG := bzot
 CFLAGS := -Wall -Wextra -g
+PROG := bzot
+SRCS := main.c lib/net.c
+OBJS := $(SRCS:.c=.o)
 
-OBJFILES := $(CFILES:.c=.o)
+UNIT_TEST := tests/test_unit
+UNIT_SRCS := tests/test_unit.c lib/net.c
 
-$(PROG) : $(OBJFILES)
-	$(CC) -o $@ $^ $(CFLAGS)
+$(PROG): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $^
 
-.PHONY: clean
-clean :
-	rm -f $(PROG) $(OBJFILES)
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(UNIT_TEST): $(UNIT_SRCS)
+	$(CC) $(CFLAGS) -I. -o $@ $^
+
+.PHONY: test clean
+
+test: $(PROG) $(UNIT_TEST)
+	./$(UNIT_TEST)
+	python3 -m unittest discover -s tests -v
+
+clean:
+	rm -f $(PROG) $(OBJS) $(UNIT_TEST)
