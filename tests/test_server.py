@@ -95,6 +95,20 @@ class BzotIntegrationTest(unittest.TestCase):
             f.write(b"top secret")
         os.chmod(cls.unreadable_path, 0)
 
+        # Hidden files that must never be served
+        with open(os.path.join(cls.docroot, ".env"), "wb") as f:
+            f.write(b"SECRET=1\n")
+        os.makedirs(os.path.join(cls.docroot, ".git"))
+        with open(os.path.join(cls.docroot, ".git", "config"), "wb") as f:
+            f.write(b"[core]\n")
+        os.makedirs(os.path.join(cls.docroot, ".well-known"))
+        with open(os.path.join(cls.docroot, ".well-known", "security.txt"), "wb") as f:
+            f.write(b"Contact: mailto:security@example.com\n")
+
+        os.makedirs(os.path.join(cls.docroot, "my dir"))
+        with open(os.path.join(cls.docroot, "my dir", "index.html"), "wb") as f:
+            f.write(b"<h1>Spaced</h1>\n")
+
         cls.proc = subprocess.Popen(
             [BZOT_BIN, "-p", str(cls.port), "-b", HOST, "-d", cls.docroot],
             stdout=subprocess.PIPE,
@@ -137,7 +151,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.3.0")
+        self.assertEqual(headers["server"], "bzot/0.4.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -298,11 +312,135 @@ class BzotIntegrationTest(unittest.TestCase):
         for status in results:
             self.assertEqual(status, "HTTP/1.1 200 OK")
 
+    # Testing whether -s rejects values that could inject headers (CR/LF) or are too long.
+    def test_server_header_rejects_unsafe_values(self) -> None:
+        for bad in ["evil\r\nSet-Cookie: x=1", "A" * 200]:
+            res = subprocess.run(
+                [BZOT_BIN, "-p", str(find_free_port()), "-d", self.docroot, "-s", bad],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Invalid server_id", res.stderr)
+
+    # Testing whether every kind of response carries anti-framing and nosniff headers.
+    def test_security_headers_on_all_responses(self) -> None:
+        _, headers, _ = parse_response(
+            self.send_raw(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        last_mod = headers["last-modified"].encode("ascii")
+        requests = {
+            "200": b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "301": b"GET /posts HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "304": b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n"
+                   b"If-Modified-Since: " + last_mod + b"\r\n\r\n",
+            "400": b"GET /bad%ZZ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "404": b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "405": b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        }
+        for code, req in requests.items():
+            with self.subTest(code=code):
+                status, headers, _ = parse_response(self.send_raw(req))
+                self.assertIn(f" {code} ", status)
+                self.assertIn("date", headers)
+                self.assertTrue(headers["date"].endswith(" GMT"))
+                self.assertEqual(headers.get("x-frame-options"), "DENY")
+                self.assertEqual(headers.get("content-security-policy"), "frame-ancestors 'none'")
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+
+    # Testing HTTP/1.1 Host requirement, HTTP/1.0 fallback, and absolute-form targets.
+    def test_host_header_and_absolute_form(self) -> None:
+        status, _, _ = parse_response(self.send_raw(b"GET / HTTP/1.1\r\n\r\n"))
+        self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+        status, _, _ = parse_response(
+            self.send_raw(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+        status, _, body = parse_response(self.send_raw(b"GET / HTTP/1.0\r\n\r\n"))
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertIn(b"Hello from bzot", body)
+
+        status, _, body = parse_response(
+            self.send_raw(b"GET http://localhost/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertIn(b"Hello from bzot", body)
+
+    # Testing whether -a without TLS flags fails fast.
+    def test_client_ca_without_tls_fails(self) -> None:
+        res = subprocess.run(
+            [BZOT_BIN, "-a", "/nonexistent.pem"], capture_output=True, text=True, timeout=2
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("-a", res.stderr)
+
+    # Testing whether dotfiles/dot-directories are hidden (404) while /.well-known/ is served.
+    def test_dotfiles_are_hidden(self) -> None:
+        for path in [b"/.env", b"/.git/config", b"/.git/", b"/.git", b"/posts/../.env", b"/%2Eenv"]:
+            with self.subTest(path=path):
+                status, _, body = parse_response(
+                    self.send_raw(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 404 Not Found")
+                self.assertNotIn(b"SECRET", body)
+                self.assertNotIn(b"[core]", body)
+
+        status, _, body = parse_response(
+            self.send_raw(b"GET /.well-known/security.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertIn(b"Contact:", body)
+
+    # Testing whether directory redirects cannot become protocol-relative and are properly encoded.
+    def test_redirect_location_is_safe(self) -> None:
+        cases = [
+            (b"//posts", "/posts/"),
+            (b"///posts", "/posts/"),
+            (b"/posts?page=2&q=a%20b", "/posts/?page=2&q=a%20b"),
+            (b"/my%20dir", "/my%20dir/"),
+        ]
+        for target, expected in cases:
+            with self.subTest(target=target):
+                status, headers, _ = parse_response(
+                    self.send_raw(b"GET " + target + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(headers["location"], expected)
+
+    # Testing whether a slowloris client trickling header bytes is cut off by the request deadline.
+    def test_slow_client_is_disconnected(self) -> None:
+        start = time.monotonic()
+        closed_at = None
+        with socket.create_connection((HOST, self.port), timeout=1) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\n")
+            while time.monotonic() - start < 20:
+                try:
+                    sock.sendall(b"X")  # never completes the headers
+                    data = sock.recv(4096)
+                    if data == b"":
+                        closed_at = time.monotonic()
+                        break
+                except socket.timeout:
+                    continue
+                except (BrokenPipeError, ConnectionResetError):
+                    closed_at = time.monotonic()
+                    break
+        self.assertIsNotNone(closed_at, "slow client was never disconnected")
+        elapsed = closed_at - start
+        # REQUEST_DEADLINE_SEC is 10: well before the 8 KiB limit would be reached
+        self.assertGreaterEqual(elapsed, 8)
+        self.assertLess(elapsed, 14)
+        # Server is still healthy afterwards
+        self.test_get_root_index()
+
     # Testing whether -v prints the version string (with +tls when compiled in) and exits 0.
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.3.0 (+tls)" if bzot_has_tls() else "bzot 0.3.0"
+        expected = "bzot 0.4.0 (+tls)" if bzot_has_tls() else "bzot 0.4.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether passing -c without -k fails fast with a non-zero exit code.
@@ -446,7 +584,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.3.0")
+        self.assertEqual(headers["server"], "bzot/0.4.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -487,6 +625,97 @@ class BzotTlsIntegrationTest(unittest.TestCase):
         big_req = b"GET / HTTP/1.1\r\nX-Big: " + (b"A" * 9000) + b"\r\n\r\n"
         status, _, _ = parse_response(self.send_tls(big_req))
         self.assertEqual(status, "HTTP/1.1 431 Request Header Fields Too Large")
+
+    # Testing whether a client that never completes the TLS handshake is cut off by the deadline.
+    def test_https_stalled_handshake_is_disconnected(self) -> None:
+        start = time.monotonic()
+        with socket.create_connection((HOST, self.port), timeout=20) as sock:
+            sock.sendall(b"\x16\x03\x01")  # start of a TLS record, then stall
+            try:
+                data = sock.recv(4096)
+            except ConnectionResetError:
+                data = b""
+        elapsed = time.monotonic() - start
+        self.assertEqual(data, b"")
+        self.assertLess(elapsed, 14)
+
+    # Testing whether HTTPS responses also carry the anti-framing headers.
+    def test_https_security_headers(self) -> None:
+        _, headers, _ = parse_response(
+            self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertIn("date", headers)
+        self.assertEqual(headers.get("x-frame-options"), "DENY")
+        self.assertEqual(headers.get("content-security-policy"), "frame-ancestors 'none'")
+
+    # Testing whether -a enforces mutual TLS (rejects clients without a cert signed by the CA).
+    def test_https_mutual_tls_client_ca(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_key = os.path.join(tmp, "ca.key")
+            ca_cert = os.path.join(tmp, "ca.pem")
+            cli_key = os.path.join(tmp, "client.key")
+            cli_csr = os.path.join(tmp, "client.csr")
+            cli_cert = os.path.join(tmp, "client.pem")
+            for cmd in [
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", ca_key, "-out", ca_cert, "-days", "1", "-subj", "/CN=TestCA"],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", cli_key, "-out", cli_csr, "-subj", "/CN=TestClient"],
+                ["openssl", "x509", "-req", "-in", cli_csr, "-CA", ca_cert, "-CAkey", ca_key,
+                 "-CAcreateserial", "-out", cli_cert, "-days", "1"],
+            ]:
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [
+                    BZOT_BIN, "-p", str(port), "-b", HOST, "-d", self.docroot,
+                    "-c", self.cert_path, "-k", self.key_path, "-a", ca_cert,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                client_ctx.check_hostname = False
+                client_ctx.verify_mode = ssl.CERT_NONE
+                client_ctx.load_cert_chain(certfile=cli_cert, keyfile=cli_key)
+
+                # Wait until server is ready and accepts an authenticated client
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection((HOST, port), timeout=0.5) as raw:
+                            with client_ctx.wrap_socket(raw, server_hostname="localhost") as s:
+                                s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                status, _, body = parse_response(recv_all(s))
+                                break
+                    except (ConnectionRefusedError, OSError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("Timed out waiting for mTLS bzot instance")
+
+                self.assertEqual(status, "HTTP/1.1 200 OK")
+                self.assertIn(b"Hello over HTTPS", body)
+
+                # A client without a certificate must be rejected by the TLS handshake or close
+                rejected = False
+                try:
+                    with socket.create_connection((HOST, port), timeout=1.0) as raw:
+                        with self.ssl_ctx.wrap_socket(raw, server_hostname="localhost") as s:
+                            s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                            data = recv_all(s)
+                            if data == b"":
+                                rejected = True
+                except (ssl.SSLError, OSError):
+                    rejected = True
+                self.assertTrue(rejected, "Unauthenticated TLS client was not rejected")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, _ = proc.communicate(timeout=3)
+            # Verify access log includes UTC timestamp and client IP
+            self.assertRegex(out, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 127\.0\.0\.1 200 GET /")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,14 @@
 
 #define HTTP_MAX_PATH 2048
 #define HTTP_MAX_DATE 128
+#define HTTP_MAX_HOST 256
+
+/*
+ * Worst-case size of a redirect Location built by http_build_location():
+ * path + query together are shorter than HTTP_MAX_PATH raw bytes, every byte
+ * may expand to a 3-byte %XX escape, plus the trailing '/' and NUL.
+ */
+#define HTTP_MAX_LOCATION (HTTP_MAX_PATH * 3 + 4)
 
 typedef enum {
   HTTP_METHOD_GET,
@@ -38,6 +46,8 @@ typedef enum {
 typedef struct {
   http_method_t method;
   char path[HTTP_MAX_PATH];
+  char query[HTTP_MAX_PATH]; /* raw (still percent-encoded) query, without '?' */
+  char host[HTTP_MAX_HOST];
   char if_modified_since[HTTP_MAX_DATE];
 } http_request_t;
 
@@ -67,7 +77,8 @@ bool http_parse_date(const char *date_str, time_t *out);
 
 /*
  * Safely resolves req_path under canonical docroot_real.
- * Blocks path traversal and symlinks escaping docroot_real (403), detects
+ * Blocks path traversal and symlinks escaping docroot_real (403), hides
+ * dotfiles/dot-directories such as .git or .env (404, except /.well-known/), detects
  * directories missing a trailing slash (301 with *needs_redirect = true),
  * resolves directory indexes to index.html, and verifies readability.
  * Returns 200 on a servable regular file, 301 for redirect, or 400/403/404.
@@ -87,6 +98,14 @@ void http_send_error(net_conn_t *conn,
                      const char *docroot_real,
                      bool is_head,
                      const char *server_header);
+
+/*
+ * Builds a safe "<path>/[?query]" redirect target for directory requests.
+ * Collapses leading slashes (so "//host" can never become a protocol-relative
+ * URL), percent-encodes the decoded path, and appends the raw query string.
+ * Returns 0 on success, -1 if out is too small.
+ */
+int http_build_location(const char *path, const char *query, char *out, size_t out_size);
 
 /* Sends a 301 Moved Permanently redirect to the given Location. */
 void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header);

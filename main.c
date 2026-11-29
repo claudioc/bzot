@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -70,6 +71,21 @@
 /* Read/write timeout per client socket so stalled connections cannot hog workers. */
 #define IO_TIMEOUT_SEC 10
 
+/*
+ * Hard wall-clock budgets per connection. IO_TIMEOUT_SEC alone only bounds each
+ * individual read()/write(), so a client trickling one byte every few seconds
+ * (slowloris) could otherwise hold a worker for hours and, with MAX_WORKERS
+ * such clients, take the whole server down.
+ *   - REQUEST_DEADLINE_SEC covers the TLS handshake plus reading all headers.
+ *   - RESPONSE_DEADLINE_SEC bounds sending the response (slow-read clients).
+ * Enforced with alarm() in the forked worker; on expiry the worker exits.
+ */
+#define REQUEST_DEADLINE_SEC 10
+#define RESPONSE_DEADLINE_SEC 300
+
+/* Max length of the -s Server header value. */
+#define MAX_SERVER_ID_LEN 128
+
 // Using lldb on OSX, we can't debug child processes with VSC
 #define USE_MULTIPROCESS true
 
@@ -98,7 +114,40 @@ static void cleanup_worker(int sig) {
   }
   errno = saved_errno;
 }
+
+/* Log line written by the SIGALRM handler; switched when the request phase ends. */
+static const char *volatile deadline_log_line = "408 - - (request deadline exceeded)\n";
+
+/*
+ * SIGALRM handler for a worker whose deadline expired: logs with the
+ * async-signal-safe write() and terminates the worker immediately.
+ */
+static void handle_deadline(int sig) {
+  (void)sig;
+  const char *msg = deadline_log_line;
+  ssize_t r = write(STDOUT_FILENO, msg, strlen(msg));
+  (void)r;
+  _exit(0);
+}
+
+/* Installs the per-worker SIGALRM deadline handler (called in the child after fork). */
+static void setup_worker_deadline(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handle_deadline;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGALRM, &sa, NULL);
+}
 #endif
+
+/* Arms (or re-arms) the worker's wall-clock deadline. No-op in single-process debug mode. */
+static void set_deadline(unsigned int seconds) {
+#if USE_MULTIPROCESS
+  alarm(seconds);
+#else
+  (void)seconds;
+#endif
+}
 
 /*
  * Installs signal handlers once at startup: ignores SIGPIPE, catches
@@ -160,6 +209,11 @@ static bool drop_privileges(const char *username) {
     fprintf(stderr, "setuid(%u) failed: %s\n", (unsigned)pw->pw_uid, strerror(errno));
     return false;
   }
+  /* Paranoia: make sure root cannot be regained (e.g. saved-set-uid quirks) */
+  if (pw->pw_uid != 0 && (setuid(0) == 0 || seteuid(0) == 0)) {
+    fprintf(stderr, "Privilege drop failed: root privileges could be regained\n");
+    return false;
+  }
   return true;
 }
 
@@ -167,14 +221,17 @@ static bool drop_privileges(const char *username) {
 static void print_usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
-          "[-c cert.pem -k key.pem] [-u user] [-v] [-h]\n"
+          "[-c cert.pem -k key.pem [-a client_ca.pem]] [-u user] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
           "  -s server_id  Server header value, or \"\" to disable (default: %s)\n"
           "  -c cert.pem   TLS certificate chain file in PEM format (enables HTTPS)\n"
           "  -k key.pem    TLS private key file in PEM format (required with -c)\n"
+          "  -a ca.pem     Require TLS client certs signed by this CA (mutual TLS,\n"
+          "                e.g. Cloudflare Authenticated Origin Pulls)\n"
           "  -u user       Drop privileges to this user after binding socket\n"
+          "                (required when started as root)\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -184,9 +241,20 @@ static void print_usage(const char *prog) {
           BZOT_DEFAULT_CONFIG.server_identity);
 }
 
-/* Writes a single-line access log entry to stdout (suitable for journald). */
-static void access_log(int status, const char *method, const char *path) {
-  printf("%d %s %s\n", status, method ? method : "-", path ? path : "-");
+/* Writes a single-line UTC access log entry to stdout (suitable for journald). */
+static void access_log(const char *client_ip, int status, const char *method, const char *path) {
+  char ts[32] = "-";
+  time_t now = time(NULL);
+  struct tm gm;
+  if (gmtime_r(&now, &gm) != NULL) {
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &gm);
+  }
+  printf("%s %s %d %s %s\n",
+         ts,
+         client_ip ? client_ip : "-",
+         status,
+         method ? method : "-",
+         path ? path : "-");
   fflush(stdout);
 }
 
@@ -197,10 +265,12 @@ static void access_log(int status, const char *method, const char *path) {
  * path safely inside docroot_real, and serves the static file or error.
  */
 static void handle_connection(int sockfd,
+                              const char *client_ip,
                               const char *docroot_real,
                               const char *server_header,
                               tls_ctx_t *tls_ctx) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
+  set_deadline(REQUEST_DEADLINE_SEC);
 
   net_conn_t conn = {.fd = sockfd, .tls = NULL};
   if (tls_ctx != NULL) {
@@ -230,10 +300,16 @@ static void handle_connection(int sockfd,
     }
   }
 
+  /* Request phase over (complete, oversized, or client gone): bound the reply phase */
+#if USE_MULTIPROCESS
+  deadline_log_line = "000 - - (response deadline exceeded)\n";
+#endif
+  set_deadline(RESPONSE_DEADLINE_SEC);
+
   if (!headers_complete) {
     if (total_read == MAX_REQUEST_SIZE) {
       http_send_error(&conn, 431, NULL, false, server_header);
-      access_log(431, NULL, NULL);
+      access_log(client_ip, 431, NULL, NULL);
       if (conn.tls == NULL) {
         shutdown(sockfd, SHUT_WR);
         char drain[1024];
@@ -255,7 +331,7 @@ static void handle_connection(int sockfd,
   int parse_err = http_parse_request(buffer, &req);
   if (parse_err != 0) {
     http_send_error(&conn, parse_err, NULL, false, server_header);
-    access_log(parse_err, NULL, NULL);
+    access_log(client_ip, parse_err, NULL, NULL);
     net_conn_close(&conn);
     return;
   }
@@ -267,16 +343,20 @@ static void handle_connection(int sockfd,
       docroot_real, req.path, resolved_path, sizeof(resolved_path), &needs_redirect);
 
   if (status == 301 && needs_redirect) {
-    char location[HTTP_MAX_PATH + 2];
-    snprintf(location, sizeof(location), "%s/", req.path);
-    http_send_redirect(&conn, location, server_header);
+    char location[HTTP_MAX_LOCATION];
+    if (http_build_location(req.path, req.query, location, sizeof(location)) == 0) {
+      http_send_redirect(&conn, location, server_header);
+    } else {
+      status = 400;
+      http_send_error(&conn, status, NULL, req.method == HTTP_METHOD_HEAD, server_header);
+    }
   } else if (status == 200) {
     status = http_serve_file(&conn, resolved_path, &req, server_header);
   } else {
     http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
   }
 
-  access_log(status, method_str, req.path);
+  access_log(client_ip, status, method_str, req.path);
   net_conn_close(&conn);
 }
 
@@ -284,7 +364,7 @@ int main(int argc, char **argv) {
   bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:u:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:u:vh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -307,6 +387,18 @@ int main(int argc, char **argv) {
           cfg.send_server_header = false;
           cfg.server_identity = NULL;
         } else {
+          size_t id_len = strlen(optarg);
+          bool id_ok = id_len <= MAX_SERVER_ID_LEN;
+          for (size_t i = 0; id_ok && i < id_len; i++) {
+            unsigned char c = (unsigned char)optarg[i];
+            id_ok = c >= 0x20 && c < 0x7F; /* printable ASCII only: no CR/LF header injection */
+          }
+          if (!id_ok) {
+            fprintf(stderr,
+                    "Invalid server_id: must be printable ASCII, at most %d chars\n",
+                    MAX_SERVER_ID_LEN);
+            return EXIT_FAILURE;
+          }
           cfg.send_server_header = true;
           cfg.server_identity = optarg;
         }
@@ -316,6 +408,9 @@ int main(int argc, char **argv) {
         break;
       case 'k':
         cfg.tls_key = optarg;
+        break;
+      case 'a':
+        cfg.tls_client_ca = optarg;
         break;
       case 'u':
         cfg.user = optarg;
@@ -334,6 +429,17 @@ int main(int argc, char **argv) {
 
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
     fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
+    return EXIT_FAILURE;
+  }
+  if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
+    fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
+    return EXIT_FAILURE;
+  }
+
+  /* Never serve requests as root: a single bug would then mean full system compromise */
+  if (geteuid() == 0 && cfg.user == NULL) {
+    fprintf(stderr,
+            "Refusing to run as root: pass -u <user> to drop privileges after binding\n");
     return EXIT_FAILURE;
   }
 
@@ -356,7 +462,7 @@ int main(int argc, char **argv) {
    */
   tls_ctx_t *tls_ctx = NULL;
   if (cfg.tls_cert != NULL) {
-    tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key);
+    tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key, cfg.tls_client_ca);
     if (tls_ctx == NULL) {
       return EXIT_FAILURE;
     }
@@ -375,10 +481,12 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
+  /*
+   * SO_REUSEADDR only (allows quick restarts with sockets in TIME_WAIT).
+   * SO_REUSEPORT is deliberately not set: it would let a second instance bind
+   * the same port and silently receive part of the traffic.
+   */
   net_set_sock_opt(server_sockfd, SO_REUSEADDR, true);
-#ifdef SO_REUSEPORT
-  net_set_sock_opt(server_sockfd, SO_REUSEPORT, true);
-#endif
 
   struct sockaddr_in server;
   memset(&server, 0, sizeof(server));
@@ -412,13 +520,16 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
-  printf("bzot %s serving %s on %s://%s:%d...\n",
+  printf("bzot %s serving %s on %s://%s:%d%s...\n",
          BZOT_VERSION,
          docroot_real,
          tls_ctx ? "https" : "http",
          cfg.bind_addr,
-         cfg.port);
+         cfg.port,
+         cfg.tls_client_ca ? " (client certificates required)" : "");
   fflush(stdout);
+
+  time_t last_accept_error_log = 0;
 
   while (running) {
     /*
@@ -440,8 +551,27 @@ int main(int argc, char **argv) {
       if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK) {
         continue;
       }
-      fprintf(stderr, "Accept failed on server socket: %s\n", strerror(errno));
+      int accept_errno = errno;
+      /* Rate-limit the log: these errors repeat on every loop iteration */
+      time_t now = time(NULL);
+      if (now != last_accept_error_log) {
+        fprintf(stderr, "Accept failed on server socket: %s\n", strerror(accept_errno));
+        last_accept_error_log = now;
+      }
+      /*
+       * Out of descriptors/memory: the pending connection stays queued, so
+       * poll() would return immediately and spin at 100% CPU. Back off.
+       */
+      if (accept_errno == EMFILE || accept_errno == ENFILE || accept_errno == ENOBUFS ||
+          accept_errno == ENOMEM) {
+        poll(NULL, 0, 100);
+      }
       continue;
+    }
+
+    char client_ip[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &client.sin_addr, client_ip, sizeof(client_ip)) == NULL) {
+      strcpy(client_ip, "-");
     }
 
 #if USE_MULTIPROCESS
@@ -457,6 +587,7 @@ int main(int argc, char **argv) {
         net_set_timeouts(client_sockfd, 2);
         http_send_error(&busy_conn, 503, NULL, false, server_header);
       }
+      access_log(client_ip, 503, NULL, NULL);
       close(client_sockfd);
       continue;
     }
@@ -471,8 +602,9 @@ int main(int argc, char **argv) {
 
     if (child_pid == 0) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
+      setup_worker_deadline();
       close(server_sockfd);
-      handle_connection(client_sockfd, docroot_real, server_header, tls_ctx);
+      handle_connection(client_sockfd, client_ip, docroot_real, server_header, tls_ctx);
       _exit(0);
     } else {
       active_workers++;
@@ -480,7 +612,7 @@ int main(int argc, char **argv) {
       close(client_sockfd);
     }
 #else
-    handle_connection(client_sockfd, docroot_real, server_header, tls_ctx);
+    handle_connection(client_sockfd, client_ip, docroot_real, server_header, tls_ctx);
 #endif
   }
 

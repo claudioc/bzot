@@ -56,7 +56,7 @@ static void tls_library_setup(void) {
   }
 }
 
-tls_ctx_t *tls_init(const char *cert_path, const char *key_path) {
+tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path) {
   if (cert_path == NULL || key_path == NULL) {
     return NULL;
   }
@@ -75,6 +75,17 @@ tls_ctx_t *tls_init(const char *cert_path, const char *key_path) {
     SSL_CTX_free(ssl_ctx);
     return NULL;
   }
+
+  /*
+   * - No TLS 1.2 renegotiation: clients could otherwise force repeated
+   *   expensive handshakes on one connection (CPU DoS).
+   * - Prefer the server's cipher order over the client's.
+   */
+  long opts = SSL_OP_CIPHER_SERVER_PREFERENCE;
+#ifdef SSL_OP_NO_RENEGOTIATION
+  opts |= SSL_OP_NO_RENEGOTIATION;
+#endif
+  SSL_CTX_set_options(ssl_ctx, opts);
 
   /* Load full certificate chain (leaf + intermediates, e.g. Cloudflare Origin Cert) */
   if (SSL_CTX_use_certificate_chain_file(ssl_ctx, cert_path) != 1) {
@@ -96,6 +107,25 @@ tls_ctx_t *tls_init(const char *cert_path, const char *key_path) {
     ERR_print_errors_fp(stderr);
     SSL_CTX_free(ssl_ctx);
     return NULL;
+  }
+
+  /*
+   * Optional mutual TLS: require every client to present a certificate signed
+   * by client_ca_path. With Cloudflare "Authenticated Origin Pulls" this means
+   * only Cloudflare can talk to the origin, even if the firewall is open.
+   */
+  if (client_ca_path != NULL) {
+    if (SSL_CTX_load_verify_locations(ssl_ctx, client_ca_path, NULL) != 1) {
+      fprintf(stderr, "Failed to load client CA '%s':\n", client_ca_path);
+      ERR_print_errors_fp(stderr);
+      SSL_CTX_free(ssl_ctx);
+      return NULL;
+    }
+    STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(client_ca_path);
+    if (ca_names != NULL) {
+      SSL_CTX_set_client_CA_list(ssl_ctx, ca_names);
+    }
+    SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
   }
 
   tls_ctx_t *ctx = malloc(sizeof(*ctx));
@@ -210,9 +240,10 @@ bool tls_is_supported(void) {
   return false;
 }
 
-tls_ctx_t *tls_init(const char *cert_path, const char *key_path) {
+tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path) {
   (void)cert_path;
   (void)key_path;
+  (void)client_ca_path;
   fprintf(stderr, "TLS support is not compiled in (rebuild with TLS=1)\n");
   return NULL;
 }

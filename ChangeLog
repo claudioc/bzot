@@ -1,0 +1,37 @@
+# ChangeLog
+
+All notable changes to `bzot` are documented in this file.
+
+## 0.4.0 - 2026-11-29
+
+### Security
+- **Slowloris / slow-read protection**: Enforce per-worker wall-clock deadlines via `alarm()` (10 s for TLS handshake + request headers, 300 s for response streaming).
+- **Hide dotfiles**: Return `404 Not Found` for any path segment starting with `.` (such as `.git` or `.env`), including symlinks pointing to hidden files, while keeping `/.well-known/` accessible.
+- **Safe directory redirects**: Collapse repeated leading slashes (`//dir` -> `/dir/`), percent-encode `Location` targets, and preserve query strings.
+- **Security headers**: Send `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff` on every response.
+- **TLS hardening & mutual TLS**: Disable TLS 1.2 renegotiation (`SSL_OP_NO_RENEGOTIATION`), enable server cipher preference (`SSL_OP_CIPHER_SERVER_PREFERENCE`), and add `-a <ca.pem>` to require client certificates (e.g., Cloudflare Authenticated Origin Pulls).
+- **Privilege drop hardening**: Refuse to run as `root` without `-u <user>` and verify `setuid(0)` / `seteuid(0)` fail after dropping privileges.
+- **TOCTOU mitigation**: Open canonicalized static files and custom `404.html` with `O_RDONLY | O_NOFOLLOW` (mapping `ELOOP` to `403`).
+- **Server header validation**: Reject `-s` values that are non-printable ASCII or longer than 128 characters, and avoid emitting truncated `Server` header lines.
+- **Build hardening**: Add `-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE` (plus `-pie -Wl,-z,relro,-z,now` on Linux), automatic header dependency tracking (`-MMD -MP`), and a `make asan` target.
+
+### HTTP & Operational Improvements
+- Emit the `Date` header on all HTTP responses.
+- Require a single valid `Host` header on `HTTP/1.1` requests (reject missing, empty, invalid, or duplicate `Host` headers with `400`; keep `HTTP/1.0` without `Host` supported).
+- Support absolute-form request targets (`GET http(s)://host/path HTTP/1.1`).
+- Include UTC ISO-8601 timestamps and client IPs in access logs, and log `503` worker-cap rejections.
+- Remove `SO_REUSEPORT` to avoid silent port-sharing across accidental duplicate instances.
+- Rate-limit `accept()` error logs and back off on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`.
+
+## 0.3.0 - 2026-11-28
+
+- Add OpenSSL TLS 1.2+ support (`lib/tls.h`, `lib/tls.c`, `-c`, `-k`) with optional `TLS=0` build.
+- Add privilege dropping (`-u <user>`), compact access logging, `systemd` deployment guide, and HTTPS integration tests.
+
+## 0.2.0 - 2026-11-28
+
+- Implement HTTP/1.1 static file serving (`GET`/`HEAD`, MIME map, directory `index.html` and `301` redirects, custom `404.html`, `If-Modified-Since` / `304`, chunked streaming, path traversal protection, and CLI flags).
+
+## 0.1.0 - 2026-11-28
+
+- Core hardening: bounded request headers (`431`), `EINTR` handling, `sigaction` signal management, socket I/O timeouts, `MAX_WORKERS` cap (`503`), and C/Python test suites.

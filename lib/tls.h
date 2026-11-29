@@ -31,11 +31,13 @@ typedef struct tls_conn tls_conn_t;
 bool tls_is_supported(void);
 
 /*
- * Initializes OpenSSL internally, enforces TLS 1.2+, loads the certificate
- * chain and private key from PEM files, and verifies they match.
+ * Initializes OpenSSL internally, enforces TLS 1.2+ (no renegotiation), loads
+ * the certificate chain and private key from PEM files, and verifies they match.
+ * If client_ca_path is non-NULL, clients must present a certificate signed by
+ * that CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls).
  * Returns an opaque context on success, or NULL on failure.
  */
-tls_ctx_t *tls_init(const char *cert_path, const char *key_path);
+tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path);
 
 /* Releases a TLS context created by tls_init(). Safe to call with NULL. */
 void tls_shutdown(tls_ctx_t *ctx);

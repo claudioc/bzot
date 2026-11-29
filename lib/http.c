@@ -43,6 +43,19 @@
 /* 16 KiB streaming buffer (4x 4 KiB OS pages, also matches max TLS record size). */
 #define FILE_CHUNK_SIZE 16384
 
+/*
+ * Security headers sent on every response:
+ * - X-Frame-Options / CSP frame-ancestors: forbid embedding in any <iframe>
+ *   (clickjacking). XFO covers legacy browsers; frame-ancestors is the modern
+ *   standard and takes precedence where supported.
+ * - X-Content-Type-Options: stop browsers from MIME-sniffing responses into
+ *   executable types.
+ */
+#define SECURITY_HEADERS                                  \
+  "X-Frame-Options: DENY\r\n"                             \
+  "Content-Security-Policy: frame-ancestors 'none'\r\n"   \
+  "X-Content-Type-Options: nosniff\r\n"
+
 /* Converts a single ASCII hex digit to its numeric value, or -1 if invalid. */
 static int hex_value(char c) {
   if (c >= '0' && c <= '9') {
@@ -119,6 +132,53 @@ static bool has_root_escape(const char *req_path) {
   }
 
   return false;
+}
+
+/*
+ * Returns true if any path segment is a dotfile/dot-directory (".git", ".env",
+ * ".htpasswd", ...). The "." and ".." segments are not hidden names (they are
+ * handled by has_root_escape() and realpath()). A leading "/.well-known/"
+ * segment is allowed for ACME challenges, security.txt, etc.
+ */
+static bool has_hidden_segment(const char *path) {
+  const char *p = path;
+  bool first = true;
+
+  while (*p != '\0') {
+    while (*p == '/') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    const char *start = p;
+    while (*p != '\0' && *p != '/') {
+      p++;
+    }
+    size_t len = (size_t)(p - start);
+    bool is_dot_or_dotdot = (len == 1 && start[0] == '.') ||
+                            (len == 2 && start[0] == '.' && start[1] == '.');
+    if (start[0] == '.' && !is_dot_or_dotdot) {
+      bool is_well_known = first && len == 11 && memcmp(start, ".well-known", 11) == 0;
+      if (!is_well_known) {
+        return true;
+      }
+    }
+    if (!is_dot_or_dotdot) {
+      first = false;
+    }
+  }
+
+  return false;
+}
+
+/* Returns the part of a canonical path below docroot_real (always starting with '/' or empty). */
+static const char *docroot_relative(const char *docroot_real, const char *resolved) {
+  size_t root_len = strlen(docroot_real);
+  if (root_len == 1 && docroot_real[0] == '/') {
+    return resolved;
+  }
+  return resolved + root_len;
 }
 
 /* Streams an open file descriptor to conn in fixed-size chunks. */
@@ -199,8 +259,9 @@ int http_parse_request(const char *raw, http_request_t *req) {
 
   const char *ver_start = sp2 + 1;
   size_t ver_len = (size_t)(line_end - ver_start);
-  if (!((ver_len == 8 && memcmp(ver_start, "HTTP/1.1", 8) == 0) ||
-        (ver_len == 8 && memcmp(ver_start, "HTTP/1.0", 8) == 0))) {
+  bool is_http11 = (ver_len == 8 && memcmp(ver_start, "HTTP/1.1", 8) == 0);
+  bool is_http10 = (ver_len == 8 && memcmp(ver_start, "HTTP/1.0", 8) == 0);
+  if (!is_http11 && !is_http10) {
     return 400;
   }
 
@@ -221,19 +282,77 @@ int http_parse_request(const char *raw, http_request_t *req) {
     return 405;
   }
 
-  /* Extract target path without query string or fragment */
+  /* Extract target path (origin-form "/..." or absolute-form "http(s)://host/...") */
   size_t target_len = (size_t)(sp2 - target_start);
-  if (target_start[0] != '/' || target_len >= HTTP_MAX_PATH) {
+  if (target_len == 0 || target_len >= HTTP_MAX_PATH) {
     return 400;
+  }
+
+  const char *path_start = target_start;
+  size_t path_rem = target_len;
+  bool implicit_root = false;
+
+  if (target_start[0] != '/') {
+    size_t scheme_len = 0;
+    if (target_len > 7 && strncasecmp(target_start, "http://", 7) == 0) {
+      scheme_len = 7;
+    } else if (target_len > 8 && strncasecmp(target_start, "https://", 8) == 0) {
+      scheme_len = 8;
+    } else {
+      return 400;
+    }
+
+    const char *auth_start = target_start + scheme_len;
+    const char *p_abs = auth_start;
+    while (p_abs < sp2 && *p_abs != '/' && *p_abs != '?' && *p_abs != '#') {
+      unsigned char c = (unsigned char)*p_abs;
+      if (c <= 0x20 || c >= 0x7F) {
+        return 400;
+      }
+      p_abs++;
+    }
+    if (p_abs == auth_start) {
+      return 400; /* empty authority */
+    }
+
+    if (p_abs < sp2 && *p_abs == '/') {
+      path_start = p_abs;
+      path_rem = (size_t)(sp2 - p_abs);
+    } else {
+      /* e.g. "GET http://example.com HTTP/1.1" or "GET http://example.com?a=1 HTTP/1.1" */
+      implicit_root = true;
+      path_start = p_abs;
+      path_rem = (size_t)(sp2 - p_abs);
+    }
   }
 
   char raw_target[HTTP_MAX_PATH];
   size_t copy_len = 0;
-  while (copy_len < target_len && target_start[copy_len] != '?' && target_start[copy_len] != '#') {
-    raw_target[copy_len] = target_start[copy_len];
-    copy_len++;
+  if (implicit_root) {
+    raw_target[0] = '/';
+    raw_target[1] = '\0';
+  } else {
+    while (copy_len < path_rem && path_start[copy_len] != '?' && path_start[copy_len] != '#') {
+      raw_target[copy_len] = path_start[copy_len];
+      copy_len++;
+    }
+    raw_target[copy_len] = '\0';
   }
-  raw_target[copy_len] = '\0';
+
+  /* Keep the raw query (up to any fragment) so redirects can preserve it */
+  if (copy_len < path_rem && path_start[copy_len] == '?') {
+    size_t q = copy_len + 1;
+    size_t qlen = 0;
+    while (q < path_rem && path_start[q] != '#') {
+      unsigned char c = (unsigned char)path_start[q];
+      if (c <= 0x20 || c == 0x7F) {
+        return 400;
+      }
+      req->query[qlen++] = (char)c;
+      q++;
+    }
+    req->query[qlen] = '\0';
+  }
 
   if (http_url_decode(raw_target, req->path, sizeof(req->path)) != 0) {
     return 400;
@@ -246,7 +365,8 @@ int http_parse_request(const char *raw, http_request_t *req) {
     }
   }
 
-  /* Scan headers for If-Modified-Since */
+  /* Scan headers for Host and If-Modified-Since */
+  bool seen_host = false;
   const char *p = line_end + 2;
   while (*p != '\0') {
     const char *next = strstr(p, "\r\n");
@@ -254,6 +374,38 @@ int http_parse_request(const char *raw, http_request_t *req) {
       break;
     }
     size_t hlen = (size_t)(next - p);
+
+    const char *host_prefix = "Host:";
+    size_t host_plen = 5;
+    if (hlen >= host_plen && strncasecmp(p, host_prefix, host_plen) == 0) {
+      if (seen_host) {
+        return 400; /* RFC 9112: duplicate Host header */
+      }
+      seen_host = true;
+      const char *val = p + host_plen;
+      while (val < next && (*val == ' ' || *val == '\t')) {
+        val++;
+      }
+      const char *vend = next;
+      while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
+        vend--;
+      }
+      size_t vlen = (size_t)(vend - val);
+      if (vlen == 0 || vlen >= sizeof(req->host)) {
+        return 400;
+      }
+      for (size_t i = 0; i < vlen; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c <= 0x20 || c >= 0x7F || c == '/' || c == '\\') {
+          return 400;
+        }
+      }
+      memcpy(req->host, val, vlen);
+      req->host[vlen] = '\0';
+      p = next + 2;
+      continue;
+    }
+
     const char *prefix = "If-Modified-Since:";
     size_t plen = strlen(prefix);
     if (hlen > plen && strncasecmp(p, prefix, plen) == 0) {
@@ -272,6 +424,11 @@ int http_parse_request(const char *raw, http_request_t *req) {
       }
     }
     p = next + 2;
+  }
+
+  /* RFC 9112 §3.2: HTTP/1.1 requests MUST contain a Host header */
+  if (is_http11 && !seen_host) {
+    return 400;
   }
 
   return 0;
@@ -361,6 +518,10 @@ int http_resolve_path(const char *docroot_real,
   if (has_root_escape(req_path)) {
     return 403;
   }
+  /* Hide dotfiles; 404 (not 403) so we don't reveal that e.g. /.git exists */
+  if (has_hidden_segment(req_path)) {
+    return 404;
+  }
 
   char candidate[PATH_MAX];
   int n = snprintf(candidate, sizeof(candidate), "%s%s", docroot_real, req_path);
@@ -381,6 +542,10 @@ int http_resolve_path(const char *docroot_real,
 
   if (!is_within_docroot(docroot_real, resolved)) {
     return 403;
+  }
+  /* A symlink inside docroot may still point at a hidden path */
+  if (has_hidden_segment(docroot_relative(docroot_real, resolved))) {
+    return 404;
   }
 
   struct stat st;
@@ -410,6 +575,9 @@ int http_resolve_path(const char *docroot_real,
     if (!is_within_docroot(docroot_real, index_resolved)) {
       return 403;
     }
+    if (has_hidden_segment(docroot_relative(docroot_real, index_resolved))) {
+      return 404;
+    }
     if (stat(index_resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
       return 403;
     }
@@ -438,10 +606,24 @@ int http_resolve_path(const char *docroot_real,
 
 /* Formats an optional "Server: <value>\r\n" header line into buf (empty if NULL). */
 static void format_server_header(const char *server_header, char *buf, size_t buf_size) {
+  buf[0] = '\0';
   if (server_header != NULL && server_header[0] != '\0') {
-    snprintf(buf, buf_size, "Server: %s\r\n", server_header);
-  } else {
-    buf[0] = '\0';
+    int n = snprintf(buf, buf_size, "Server: %s\r\n", server_header);
+    if (n < 0 || (size_t)n >= buf_size) {
+      buf[0] = '\0'; /* never emit a truncated header line without its CRLF */
+    }
+  }
+}
+
+/* Formats the current UTC time as a "Date: <IMF-fixdate>\r\n" header line. */
+static void format_date_header(char *buf, size_t buf_size) {
+  buf[0] = '\0';
+  char now_str[HTTP_MAX_DATE];
+  if (http_format_date(time(NULL), now_str, sizeof(now_str))) {
+    int n = snprintf(buf, buf_size, "Date: %s\r\n", now_str);
+    if (n < 0 || (size_t)n >= buf_size) {
+      buf[0] = '\0';
+    }
   }
 }
 
@@ -451,6 +633,8 @@ void http_send_error(net_conn_t *conn,
                      bool is_head,
                      const char *server_header) {
   const char *reason = status_reason(status);
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
 
@@ -462,20 +646,21 @@ void http_send_error(net_conn_t *conn,
     if (n > 0 && (size_t)n < sizeof(candidate) &&
         realpath(candidate, resolved) != NULL &&
         is_within_docroot(docroot_real, resolved)) {
-      int fd = open(resolved, O_RDONLY);
+      int fd = open(resolved, O_RDONLY | O_NOFOLLOW);
       if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-          char header[512];
+          char header[1024];
           int hlen = snprintf(
               header,
               sizeof(header),
               "HTTP/1.1 404 Not Found\r\n"
-              "%s"
+              "%s%s" SECURITY_HEADERS
               "Content-Type: text/html; charset=utf-8\r\n"
               "Content-Length: %lld\r\n"
               "Connection: close\r\n"
               "\r\n",
+              date_line,
               srv_line,
               (long long)st.st_size);
           if (hlen > 0 && (size_t)hlen < sizeof(header)) {
@@ -498,14 +683,14 @@ void http_send_error(net_conn_t *conn,
     blen = 0;
   }
 
-  char header[512];
+  char header[1024];
   int hlen;
   if (status == 405) {
     hlen = snprintf(
         header,
         sizeof(header),
         "HTTP/1.1 %d %s\r\n"
-        "%s"
+        "%s%s" SECURITY_HEADERS
         "Allow: GET, HEAD\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %d\r\n"
@@ -513,6 +698,7 @@ void http_send_error(net_conn_t *conn,
         "\r\n",
         status,
         reason,
+        date_line,
         srv_line,
         blen);
   } else {
@@ -520,13 +706,14 @@ void http_send_error(net_conn_t *conn,
         header,
         sizeof(header),
         "HTTP/1.1 %d %s\r\n"
-        "%s"
+        "%s%s" SECURITY_HEADERS
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %d\r\n"
         "Connection: close\r\n"
         "\r\n",
         status,
         reason,
+        date_line,
         srv_line,
         blen);
   }
@@ -539,20 +726,94 @@ void http_send_error(net_conn_t *conn,
   }
 }
 
+/* Path characters that may appear literally in a URL path (RFC 3986 pchar + '/'). */
+static bool is_path_safe(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+    return true;
+  }
+  return strchr("-._~!$&'()*+,;=:@/", c) != NULL && c != '\0';
+}
+
+/* Appends c to out (percent-encoding unless keep is true). Returns false on overflow. */
+static bool append_encoded(char *out, size_t out_size, size_t *pos, unsigned char c, bool keep) {
+  static const char hex[] = "0123456789ABCDEF";
+  if (keep) {
+    if (*pos + 1 >= out_size) {
+      return false;
+    }
+    out[(*pos)++] = (char)c;
+    return true;
+  }
+  if (*pos + 3 >= out_size) {
+    return false;
+  }
+  out[(*pos)++] = '%';
+  out[(*pos)++] = hex[c >> 4];
+  out[(*pos)++] = hex[c & 0x0F];
+  return true;
+}
+
+int http_build_location(const char *path, const char *query, char *out, size_t out_size) {
+  if (path == NULL || out == NULL || out_size == 0) {
+    return -1;
+  }
+
+  size_t pos = 0;
+
+  /* Collapse leading slashes: "//evil.com" must never become protocol-relative */
+  while (*path == '/') {
+    path++;
+  }
+  if (!append_encoded(out, out_size, &pos, '/', true)) {
+    return -1;
+  }
+
+  /* Re-encode the decoded path ('%', '\\', spaces, non-ASCII, ... become %XX) */
+  for (const unsigned char *p = (const unsigned char *)path; *p != '\0'; p++) {
+    if (!append_encoded(out, out_size, &pos, *p, is_path_safe(*p))) {
+      return -1;
+    }
+  }
+  if (pos == 0 || out[pos - 1] != '/') {
+    if (!append_encoded(out, out_size, &pos, '/', true)) {
+      return -1;
+    }
+  }
+
+  /* Query is still raw/percent-encoded: keep '%' and '?', escape anything else unsafe */
+  if (query != NULL && query[0] != '\0') {
+    if (!append_encoded(out, out_size, &pos, '?', true)) {
+      return -1;
+    }
+    for (const unsigned char *q = (const unsigned char *)query; *q != '\0'; q++) {
+      bool keep = is_path_safe(*q) || *q == '%' || *q == '?';
+      if (!append_encoded(out, out_size, &pos, *q, keep)) {
+        return -1;
+      }
+    }
+  }
+
+  out[pos] = '\0';
+  return 0;
+}
+
 void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header) {
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
 
-  char header[HTTP_MAX_PATH + 384];
+  char header[HTTP_MAX_LOCATION + 512];
   int hlen = snprintf(
       header,
       sizeof(header),
       "HTTP/1.1 301 Moved Permanently\r\n"
-      "%s"
+      "%s%s" SECURITY_HEADERS
       "Location: %s\r\n"
       "Content-Length: 0\r\n"
       "Connection: close\r\n"
       "\r\n",
+      date_line,
       srv_line,
       location);
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {
@@ -564,9 +825,9 @@ int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header) {
-  int fd = open(file_path, O_RDONLY);
+  int fd = open(file_path, O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
-    int err_status = (errno == EACCES) ? 403 : 404;
+    int err_status = (errno == EACCES || errno == ELOOP) ? 403 : 404;
     http_send_error(conn, err_status, NULL, req->method == HTTP_METHOD_HEAD, server_header);
     return err_status;
   }
@@ -578,6 +839,8 @@ int http_serve_file(net_conn_t *conn,
     return 403;
   }
 
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
 
@@ -588,16 +851,17 @@ int http_serve_file(net_conn_t *conn,
   if (has_date && req->if_modified_since[0] != '\0') {
     time_t ims_time = 0;
     if (http_parse_date(req->if_modified_since, &ims_time) && ims_time >= st.st_mtime) {
-      char not_mod[512];
+      char not_mod[1024];
       int nlen = snprintf(
           not_mod,
           sizeof(not_mod),
           "HTTP/1.1 304 Not Modified\r\n"
-          "%s"
+          "%s%s" SECURITY_HEADERS
           "Last-Modified: %s\r\n"
           "Cache-Control: public, max-age=3600\r\n"
           "Connection: close\r\n"
           "\r\n",
+          date_line,
           srv_line,
           last_mod);
       if (nlen > 0 && (size_t)nlen < sizeof(not_mod)) {
@@ -609,20 +873,21 @@ int http_serve_file(net_conn_t *conn,
   }
 
   const char *mime = http_mime_type(file_path);
-  char header[640];
+  char header[1024];
   int hlen;
   if (has_date) {
     hlen = snprintf(
         header,
         sizeof(header),
         "HTTP/1.1 200 OK\r\n"
-        "%s"
+        "%s%s" SECURITY_HEADERS
         "Content-Type: %s\r\n"
         "Content-Length: %lld\r\n"
         "Last-Modified: %s\r\n"
         "Cache-Control: public, max-age=3600\r\n"
         "Connection: close\r\n"
         "\r\n",
+        date_line,
         srv_line,
         mime,
         (long long)st.st_size,
@@ -632,12 +897,13 @@ int http_serve_file(net_conn_t *conn,
         header,
         sizeof(header),
         "HTTP/1.1 200 OK\r\n"
-        "%s"
+        "%s%s" SECURITY_HEADERS
         "Content-Type: %s\r\n"
         "Content-Length: %lld\r\n"
         "Cache-Control: public, max-age=3600\r\n"
         "Connection: close\r\n"
         "\r\n",
+        date_line,
         srv_line,
         mime,
         (long long)st.st_size);

@@ -64,10 +64,11 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.3.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.4.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
-- `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys
+- `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
+- `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -78,8 +79,13 @@ Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
 - Supports `GET` and `HEAD` (`405 Method Not Allowed` for other methods).
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
+- Hides dotfiles and dot-directories such as `.git/` or `.env` (`404 Not Found`); `/.well-known/` is still served.
+- Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
+- Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), and `X-Content-Type-Options: nosniff` on every response.
+- Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
 - Serves `<docroot>/404.html` on missing files when present, otherwise a plain-text `404 Not Found`.
-- Sets `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
+- Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
+- Requires a single valid `Host` header on HTTP/1.1 requests and accepts both origin-form (`/path`) and absolute-form (`http(s)://host/path`) request targets.
 - Streams files in 16 KiB chunks over plain TCP or TLS.
 
 To install or uninstall system-wide (defaults to `/usr/local/bin/bzot`, override with `PREFIX=...`):
@@ -101,6 +107,12 @@ The test suite includes C unit tests (`tests/test_unit.c`) and Python integratio
 
 ```sh
 make test
+```
+
+To run the C unit tests under AddressSanitizer and UndefinedBehaviorSanitizer (catches buffer overflows, use-after-free, and undefined behavior at runtime):
+
+```sh
+make asan
 ```
 
 ## Running as a Service (Ubuntu / systemd + Cloudflare)

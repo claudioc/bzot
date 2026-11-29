@@ -37,6 +37,7 @@ typedef struct {
   const char *server_identity;
   const char *tls_cert;
   const char *tls_key;
+  const char *tls_client_ca;
   const char *user;
 } bzot_config_t;
 
@@ -48,6 +49,7 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .server_identity = "bzot/" BZOT_VERSION,
     .tls_cert = NULL,
     .tls_key = NULL,
+    .tls_client_ca = NULL,
     .user = NULL,
 };
 

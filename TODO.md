@@ -36,6 +36,20 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [x] `systemd` unit file and firewall guide in `README.md`
 - [x] HTTPS integration tests in `tests/test_server.py`
 
+## Phase 3.5: Security Review Fixes (done)
+- [x] Per-connection wall-clock deadlines (`alarm()`): 10 s for handshake + headers, 300 s for the response (slowloris / slow-read DoS)
+- [x] Hide dotfiles and dot-directories (`.git`, `.env`, ...) with `404`, allow `/.well-known/`
+- [x] Safe directory redirects: collapse leading slashes (no protocol-relative open redirect), percent-encode `Location`, keep query string
+- [x] Anti-framing and nosniff headers on every response (`X-Frame-Options`, `CSP frame-ancestors`, `X-Content-Type-Options`)
+- [x] Validate `-s` server id (printable ASCII, max 128 chars)
+- [x] Harden TLS (`SSL_OP_NO_RENEGOTIATION`, `SSL_OP_CIPHER_SERVER_PREFERENCE`) and add `-a <ca.pem>` mutual TLS (Cloudflare Authenticated Origin Pulls)
+- [x] Refuse to run as `root` without `-u <user>`, verify `setuid(0)` fails after dropping privileges
+- [x] Remove `SO_REUSEPORT` and back off on `EMFILE`/`ENFILE`/`ENOMEM` in `accept()`
+- [x] Mitigate file-open TOCTOU with `O_NOFOLLOW` on canonicalized paths
+- [x] Add `Date` header on all responses, require `Host` on HTTP/1.1 (reject duplicates), accept absolute-form targets
+- [x] Include UTC timestamp and client IP in access logs (and log `503` rejections)
+- [x] Harden `Makefile` (`-O2`, `_FORTIFY_SOURCE=2`, `-fstack-protector-strong`, PIE/RELRO on Linux, `-MMD -MP` header deps, `make asan`)
+
 ## Phase 4: Replace nginx (Config, Virtual Hosts, Basic Auth & Reverse Proxy)
 - [ ] Simple config file (`bzot.conf`, overridden by CLI flags) supporting multiple virtual hosts (`Host:` routing), static docroots, `301` redirects (e.g. `cica.li` -> `claudio.cica.li`), and path-prefix rules
 - [ ] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header)

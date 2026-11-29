@@ -151,18 +151,86 @@ static void test_parse_request(void) {
                             &req) == 0);
   assert(req.method == HTTP_METHOD_GET);
   assert(strcmp(req.path, "/posts/hello world.html") == 0);
+  assert(strcmp(req.host, "example.com") == 0);
   assert(strcmp(req.if_modified_since, "Sun, 06 Nov 1994 08:49:37 GMT") == 0);
 
+  /* HTTP/1.0 does not require a Host header */
   assert(http_parse_request("HEAD /index.html HTTP/1.0\r\n\r\n", &req) == 0);
   assert(req.method == HTTP_METHOD_HEAD);
   assert(strcmp(req.path, "/index.html") == 0);
 
-  assert(http_parse_request("POST /submit HTTP/1.1\r\n\r\n", &req) == 405);
-  assert(http_parse_request("DELETE /index.html HTTP/1.1\r\n\r\n", &req) == 405);
-  assert(http_parse_request("GET relative/path HTTP/1.1\r\n\r\n", &req) == 400);
-  assert(http_parse_request("GET / HTTP/2.0\r\n\r\n", &req) == 400);
-  assert(http_parse_request("GET /bad%00 HTTP/1.1\r\n\r\n", &req) == 400);
+  /* HTTP/1.1 requires exactly one valid Host header */
+  assert(http_parse_request("GET /index.html HTTP/1.1\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /index.html HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /index.html HTTP/1.1\r\nHost: \r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /index.html HTTP/1.1\r\nHost: bad/host\r\n\r\n", &req) == 400);
+
+  /* Absolute-form request targets (RFC 9112 §3.2.2) */
+  assert(http_parse_request("GET http://example.com/posts/hi.html?x=1 HTTP/1.1\r\n"
+                            "Host: example.com\r\n\r\n",
+                            &req) == 0);
+  assert(strcmp(req.path, "/posts/hi.html") == 0);
+  assert(strcmp(req.query, "x=1") == 0);
+
+  assert(http_parse_request("GET https://example.com:443 HTTP/1.1\r\n"
+                            "Host: example.com\r\n\r\n",
+                            &req) == 0);
+  assert(strcmp(req.path, "/") == 0);
+  assert(req.query[0] == '\0');
+
+  assert(http_parse_request("GET http://example.com?a=1 HTTP/1.1\r\n"
+                            "Host: example.com\r\n\r\n",
+                            &req) == 0);
+  assert(strcmp(req.path, "/") == 0);
+  assert(strcmp(req.query, "a=1") == 0);
+
+  assert(http_parse_request("GET ftp://example.com/file HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET http:///path HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
+
+  assert(http_parse_request("POST /submit HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 405);
+  assert(http_parse_request("DELETE /index.html HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 405);
+  assert(http_parse_request("GET relative/path HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET / HTTP/2.0\r\nHost: x\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /bad%00 HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GARBAGE\r\n\r\n", &req) == 400);
+
+  /* Raw query is preserved (without '?' and fragment) for redirects */
+  assert(http_parse_request("GET /dir?a=1&b=%20x#frag HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 0);
+  assert(strcmp(req.path, "/dir") == 0);
+  assert(strcmp(req.query, "a=1&b=%20x") == 0);
+  assert(http_parse_request("GET /dir HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 0);
+  assert(req.query[0] == '\0');
+}
+
+/* Testing whether http_build_location collapses leading slashes and re-encodes unsafe bytes. */
+static void test_build_location(void) {
+  char out[HTTP_MAX_LOCATION];
+
+  assert(http_build_location("/posts", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/posts/") == 0);
+
+  /* "//evil.com" must not become a protocol-relative redirect */
+  assert(http_build_location("//evil.com", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/evil.com/") == 0);
+  assert(http_build_location("///a//b", NULL, out, sizeof(out)) == 0);
+  assert(strcmp(out, "/a//b/") == 0);
+
+  /* Backslash (browsers treat "/\" like "//"), spaces, '%' and non-ASCII are escaped */
+  assert(http_build_location("/\\evil.com", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/%5Cevil.com/") == 0);
+  assert(http_build_location("/my dir", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/my%20dir/") == 0);
+  assert(http_build_location("/100%", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/100%25/") == 0);
+  assert(http_build_location("/caf\xc3\xa9", "", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/caf%C3%A9/") == 0);
+
+  /* Query is kept as-is (already encoded) */
+  assert(http_build_location("/dir", "a=1&b=%20x", out, sizeof(out)) == 0);
+  assert(strcmp(out, "/dir/?a=1&b=%20x") == 0);
+
+  /* Overflow is reported */
+  assert(http_build_location("/abcdef", "", out, 6) == -1);
 }
 
 /* Testing whether http_mime_type maps extensions case-insensitively with a safe fallback. */
@@ -241,6 +309,46 @@ static void test_resolve_path(void) {
   assert(http_resolve_path(root_real, "/../nonexistent", resolved, sizeof(resolved), &redirect) == 403);
   assert(http_resolve_path(root_real, "/escape", resolved, sizeof(resolved), &redirect) == 403);
 
+  /* Dotfiles and dot-directories are hidden (404), /.well-known/ is allowed */
+  char dotdir[PATH_MAX + 32];
+  char dotfile[PATH_MAX + 32];
+  char envfile[PATH_MAX + 32];
+  char wkdir[PATH_MAX + 32];
+  char wkfile[PATH_MAX + 32];
+  char dotlink[PATH_MAX + 32];
+  snprintf(dotdir, sizeof(dotdir), "%s/.git", root_real);
+  snprintf(dotfile, sizeof(dotfile), "%s/.git/config", root_real);
+  snprintf(envfile, sizeof(envfile), "%s/.env", root_real);
+  snprintf(wkdir, sizeof(wkdir), "%s/.well-known", root_real);
+  snprintf(wkfile, sizeof(wkfile), "%s/.well-known/security.txt", root_real);
+  snprintf(dotlink, sizeof(dotlink), "%s/innocent.txt", root_real);
+  assert(mkdir(dotdir, 0755) == 0);
+  assert(mkdir(wkdir, 0755) == 0);
+  const char *files[] = {dotfile, envfile, wkfile};
+  for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+    f = fopen(files[i], "w");
+    assert(f != NULL);
+    fputs("x", f);
+    fclose(f);
+  }
+  assert(symlink(".env", dotlink) == 0);
+
+  assert(http_resolve_path(root_real, "/.env", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/.git/config", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/.git", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/blog/../.env", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/innocent.txt", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/./index.html", resolved, sizeof(resolved), &redirect) == 200);
+  assert(http_resolve_path(root_real, "/.well-known/security.txt", resolved, sizeof(resolved), &redirect) == 200);
+  assert(http_resolve_path(root_real, "/blog/.well-known/x", resolved, sizeof(resolved), &redirect) == 404);
+
+  unlink(dotlink);
+  unlink(wkfile);
+  unlink(envfile);
+  unlink(dotfile);
+  rmdir(wkdir);
+  rmdir(dotdir);
+
   unlink(escape_link);
   unlink(subindex);
   rmdir(subdir);
@@ -257,6 +365,7 @@ int main(void) {
   test_set_timeouts();
   test_url_decode();
   test_parse_request();
+  test_build_location();
   test_mime_type();
   test_http_date();
   test_resolve_path();
