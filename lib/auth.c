@@ -20,6 +20,7 @@
  */
 #include "auth.h"
 #include "bcrypt.h"
+#include "mem.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -51,14 +52,6 @@ struct auth_store {
   unsigned int max_cost;
   char dummy_hash[BCRYPT_HASH_BUF_SIZE];
 };
-
-/* Overwrites sensitive memory via volatile pointer so the compiler cannot optimize it away. */
-static void secure_zero(void *ptr, size_t len) {
-  volatile unsigned char *p = (volatile unsigned char *)ptr;
-  while (len-- > 0) {
-    *p++ = 0;
-  }
-}
 
 /* Constant-time byte slice equality check without early exit on mismatch. */
 static bool const_time_eq_bytes(const unsigned char *a,
@@ -299,9 +292,11 @@ auth_store_t *auth_load(const char *path) {
 
     if (!bcrypt_is_valid_hash(hash)) {
       fprintf(stderr,
-              "%s:%zu: unsupported or malformed password hash (bcrypt $2y$/$2b$/$2a$ required)\n",
+              "%s:%zu: unsupported or malformed password hash (bcrypt $2y$/$2b$/$2a$, cost %d..%d required)\n",
               path,
-              line_no);
+              line_no,
+              BCRYPT_MIN_COST,
+              BCRYPT_MAX_COST);
       ok = false;
       break;
     }
@@ -335,14 +330,14 @@ auth_store_t *auth_load(const char *path) {
 
     if (!store_append(store, &entry)) {
       fprintf(stderr, "%s:%zu: failed to store entry (cap %d)\n", path, line_no, AUTH_MAX_ENTRIES);
-      secure_zero(&entry, sizeof(entry));
+      mem_secure_zero(&entry, sizeof(entry));
       free(entry.username);
       ok = false;
       break;
     }
   }
 
-  secure_zero(line, sizeof(line));
+  mem_secure_zero(line, sizeof(line));
   fclose(fp);
 
   if (!ok) {
@@ -371,13 +366,13 @@ void auth_free(auth_store_t *store) {
   for (size_t i = 0; i < store->count; i++) {
     auth_entry_t *e = &store->entries[i];
     if (e->username != NULL) {
-      secure_zero(e->username, e->username_len);
+      mem_secure_zero(e->username, e->username_len);
       free(e->username);
     }
-    secure_zero(e, sizeof(*e));
+    mem_secure_zero(e, sizeof(*e));
   }
   free(store->entries);
-  secure_zero(store, sizeof(*store));
+  mem_secure_zero(store, sizeof(*store));
   free(store);
 }
 
@@ -453,11 +448,11 @@ bool auth_verify_header(const auth_store_t *store, const char *auth_header) {
     (void)bcrypt_verify(pass_buf, store->dummy_hash);
   }
 
-  secure_zero(pass_buf, sizeof(pass_buf));
+  mem_secure_zero(pass_buf, sizeof(pass_buf));
 
 cleanup:
-  secure_zero(token, sizeof(token));
-  secure_zero(decoded, sizeof(decoded));
+  mem_secure_zero(token, sizeof(token));
+  mem_secure_zero(decoded, sizeof(decoded));
   return valid;
 }
 
@@ -552,7 +547,7 @@ int auth_upsert_user(const char *path,
         break;
       }
     }
-    secure_zero(line, sizeof(line));
+    mem_secure_zero(line, sizeof(line));
     fclose(in);
   }
 

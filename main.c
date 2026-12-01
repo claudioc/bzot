@@ -22,6 +22,7 @@
 #include "lib/bcrypt.h"
 #include "lib/config.h"
 #include "lib/http.h"
+#include "lib/mem.h"
 #include "lib/net.h"
 #include "lib/tls.h"
 #include "lib/version.h"
@@ -249,14 +250,6 @@ static void print_usage(const char *prog) {
           BZOT_DEFAULT_CONFIG.auth_realm);
 }
 
-/* Overwrites a stack password buffer via volatile pointer. */
-static void wipe_secret(void *buf, size_t len) {
-  volatile unsigned char *p = (volatile unsigned char *)buf;
-  while (len-- > 0) {
-    *p++ = 0;
-  }
-}
-
 /*
  * Reads one password line from stdin into buf (max BCRYPT_MAX_PASSWORD_LEN),
  * disabling terminal echo when reading interactively.
@@ -333,28 +326,28 @@ static int run_passwd_mode(const char *username, const char *auth_file) {
 
   bool is_tty = (isatty(STDIN_FILENO) == 1);
   if (!read_password_input("New password: ", pw1, sizeof(pw1), is_tty)) {
-    wipe_secret(pw1, sizeof(pw1));
+    mem_secure_zero(pw1, sizeof(pw1));
     return EXIT_FAILURE;
   }
 
   if (is_tty) {
     if (!read_password_input("Confirm password: ", pw2, sizeof(pw2), true)) {
-      wipe_secret(pw1, sizeof(pw1));
-      wipe_secret(pw2, sizeof(pw2));
+      mem_secure_zero(pw1, sizeof(pw1));
+      mem_secure_zero(pw2, sizeof(pw2));
       return EXIT_FAILURE;
     }
     if (strcmp(pw1, pw2) != 0) {
       fprintf(stderr, "Passwords do not match\n");
-      wipe_secret(pw1, sizeof(pw1));
-      wipe_secret(pw2, sizeof(pw2));
+      mem_secure_zero(pw1, sizeof(pw1));
+      mem_secure_zero(pw2, sizeof(pw2));
       return EXIT_FAILURE;
     }
   }
 
   char hash_out[BCRYPT_HASH_BUF_SIZE];
   int rc = bcrypt_hash(pw1, BCRYPT_DEFAULT_COST, hash_out);
-  wipe_secret(pw1, sizeof(pw1));
-  wipe_secret(pw2, sizeof(pw2));
+  mem_secure_zero(pw1, sizeof(pw1));
+  mem_secure_zero(pw2, sizeof(pw2));
 
   if (rc != 0) {
     fprintf(stderr, "Failed to generate bcrypt hash\n");
@@ -364,7 +357,7 @@ static int run_passwd_mode(const char *username, const char *auth_file) {
   if (auth_file != NULL) {
     bool updated = false;
     if (auth_upsert_user(auth_file, username, hash_out, &updated) != 0) {
-      wipe_secret(hash_out, sizeof(hash_out));
+      mem_secure_zero(hash_out, sizeof(hash_out));
       return EXIT_FAILURE;
     }
     printf("%s user '%s' in %s\n", updated ? "Updated" : "Added", username, auth_file);
@@ -372,7 +365,7 @@ static int run_passwd_mode(const char *username, const char *auth_file) {
     printf("%s:%s\n", username, hash_out);
   }
 
-  wipe_secret(hash_out, sizeof(hash_out));
+  mem_secure_zero(hash_out, sizeof(hash_out));
   return EXIT_SUCCESS;
 }
 
@@ -461,13 +454,16 @@ static void handle_connection(int sockfd,
         }
       }
     }
+    mem_secure_zero(buffer, total_read);
     net_conn_close(&conn);
     return;
   }
 
   http_request_t req;
   int parse_err = http_parse_request(buffer, &req);
+  mem_secure_zero(buffer, total_read);
   if (parse_err != 0) {
+    mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_error(&conn, parse_err, NULL, false, server_header);
     access_log(client_ip, parse_err, NULL, NULL);
     net_conn_close(&conn);
@@ -478,11 +474,13 @@ static void handle_connection(int sockfd,
 
   /* Verify Basic Auth before path resolution so unauthenticated callers cannot probe paths */
   if (auth_store != NULL && !auth_verify_header(auth_store, req.authorization)) {
+    mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_unauthorized(&conn, auth_realm, req.method == HTTP_METHOD_HEAD, server_header);
     access_log(client_ip, 401, method_str, req.path);
     net_conn_close(&conn);
     return;
   }
+  mem_secure_zero(req.authorization, sizeof(req.authorization));
 
   char resolved_path[PATH_MAX];
   bool needs_redirect = false;

@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "bcrypt.h"
+#include "mem.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -231,14 +232,6 @@ static const blf_ctx_t BLF_INIT = {
             },
         },
 };
-
-/* Overwrites sensitive memory via volatile pointer so the compiler cannot elide it. */
-static void secure_zero(void *ptr, size_t len) {
-  volatile unsigned char *p = (volatile unsigned char *)ptr;
-  while (len-- > 0) {
-    *p++ = 0;
-  }
-}
 
 /* Maps a bcrypt Base64 character to 0..63, or returns -1 if invalid. */
 static int bcrypt_b64_val(unsigned char c) {
@@ -493,7 +486,7 @@ int bcrypt_hash_with_setting(const char *password,
 
   unsigned char salt[BCRYPT_SALT_BYTES];
   if (decode_bcrypt_b64(salt, sizeof(salt), setting + 7, 22) != 0) {
-    secure_zero(salt, sizeof(salt));
+    mem_secure_zero(salt, sizeof(salt));
     return -1;
   }
 
@@ -550,11 +543,13 @@ int bcrypt_hash_with_setting(const char *password,
            salt_b64,
            hash_b64);
 
-  secure_zero(&state, sizeof(state));
-  secure_zero(key, sizeof(key));
-  secure_zero(salt, sizeof(salt));
-  secure_zero(cdata, sizeof(cdata));
-  secure_zero(ciphertext, sizeof(ciphertext));
+  mem_secure_zero(salt_b64, sizeof(salt_b64));
+  mem_secure_zero(hash_b64, sizeof(hash_b64));
+  mem_secure_zero(&state, sizeof(state));
+  mem_secure_zero(key, sizeof(key));
+  mem_secure_zero(salt, sizeof(salt));
+  mem_secure_zero(cdata, sizeof(cdata));
+  mem_secure_zero(ciphertext, sizeof(ciphertext));
   return 0;
 }
 
@@ -596,20 +591,20 @@ int bcrypt_hash(const char *password, unsigned int cost, char out[BCRYPT_HASH_BU
 
   unsigned char salt[BCRYPT_SALT_BYTES];
   if (read_urandom(salt, sizeof(salt)) != 0) {
-    secure_zero(salt, sizeof(salt));
+    mem_secure_zero(salt, sizeof(salt));
     return -1;
   }
 
   char salt_b64[24];
   encode_bcrypt_b64(salt_b64, salt, sizeof(salt));
-  secure_zero(salt, sizeof(salt));
+  mem_secure_zero(salt, sizeof(salt));
 
   char setting[BCRYPT_SETTING_LEN + 1];
   snprintf(setting, sizeof(setting), "$2y$%02u$%.22s", cost % 100U, salt_b64);
-  secure_zero(salt_b64, sizeof(salt_b64));
+  mem_secure_zero(salt_b64, sizeof(salt_b64));
 
   int rc = bcrypt_hash_with_setting(password, setting, out);
-  secure_zero(setting, sizeof(setting));
+  mem_secure_zero(setting, sizeof(setting));
   return rc;
 }
 
@@ -623,7 +618,7 @@ bool bcrypt_verify(const char *password, const char *hash) {
 
   char computed[BCRYPT_HASH_BUF_SIZE];
   if (bcrypt_hash_with_setting(password, hash, computed) != 0) {
-    secure_zero(computed, sizeof(computed));
+    mem_secure_zero(computed, sizeof(computed));
     return false;
   }
 
@@ -631,6 +626,6 @@ bool bcrypt_verify(const char *password, const char *hash) {
   for (size_t i = 0; i < BCRYPT_HASH_LEN; i++) {
     diff |= (unsigned char)(computed[i] ^ hash[i]);
   }
-  secure_zero(computed, sizeof(computed));
+  mem_secure_zero(computed, sizeof(computed));
   return diff == 0;
 }

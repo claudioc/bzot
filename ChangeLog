@@ -2,6 +2,15 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.5.1 - 2026-12-01
+
+### Security
+- **Hardened secret wiping (`lib/mem.h`)**: Consolidate secret clearing into `mem_secure_zero()` (`volatile` byte writes + compiler memory barrier) and ensure raw request buffers, `Authorization` headers, Blowfish `P`/`S` state, plaintext password buffers, and temporary salt/hash buffers are wiped before returning.
+
+### Tests & Diagnostics
+- Add canonical OpenBSD and Solar Designer (`crypt_blowfish`) bcrypt test vectors across `$2a$`, `$2b$`, and `$2y$` in `tests/test_unit.c`, including non-ASCII `0x80..0xFF` sign-extension regression tests, `>72`-byte password rejection checks, and explicit cost-cap (`4..14`) rejection tests (`15`, `31`).
+- Include the accepted bcrypt cost range (`4..14`) in `auth_load()` invalid-hash diagnostics.
+
 ## 0.5.0 - 2026-12-01
 
 ### Features

@@ -20,6 +20,7 @@
 #include "lib/auth.h"
 #include "lib/bcrypt.h"
 #include "lib/http.h"
+#include "lib/mem.h"
 #include "lib/net.h"
 
 #include <assert.h>
@@ -368,36 +369,68 @@ static void test_resolve_path(void) {
   rmdir(root_real);
 }
 
-/* Testing whether bcrypt computes htpasswd-compatible hashes, verifies passwords, and rejects invalid inputs. */
+/*
+ * Testing whether bcrypt matches canonical OpenBSD and Solar Designer test
+ * vectors across $2a$, $2b$, and $2y$, handles 0x80..0xff bytes without
+ * signed-char sign extension, rejects >72-byte passwords, and rejects invalid hashes.
+ */
 static void test_bcrypt_vectors(void) {
   static const struct {
     const char *pw;
     const char *expected;
   } vectors[] = {
-      {"", "$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe"},
-      {"a", "$2y$04$h5/2ei.UCcZn4ns7C5auAOgxSNxIiOX3MnSqRLlh/WI5l9hu1nxDO"},
-      {"abc", "$2y$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW"},
+      /* OpenBSD canonical vectors (cost 6) */
+      {"", "$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."},
+      {"a", "$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"},
+      {"abc", "$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i"},
       {"abcdefghijklmnopqrstuvwxyz",
-       "$2y$04$OJkvc8unsOugC6V1ovVPu.vAEfuiVilFtmHorrrhJb.Mrq1rEmxb."},
+       "$2a$06$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC"},
+      {"~!@#$%^&*()      ~!@#$%^&*()PNBFRD",
+       "$2a$06$fPIsBO8qRqkjj273rfaOI.HtSV9jLDpTbZn782DC6/t7qT67P6FfO"},
+      /* Solar Designer crypt_blowfish canonical vectors (cost 5) */
+      {"U*U", "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"},
+      {"U*U*", "$2a$05$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK"},
+      {"U*U*U", "$2a$05$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a"},
+      /* Exact 72-byte Solar Designer boundary vector */
+      {"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+       "$2a$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui"},
+      /* Non-ASCII 0x80..0xff vectors (verified against htpasswd -niB) */
+      {"\xa3", "$2y$05$Ir8InSzvTy9AlIxFORyakezUbNYrm7RvsP3P5oKXJwIqa0DEPWgci"},
+      {"\xff\xff\xa3", "$2y$05$P6CejNG0aGuR.rU9AFCz.ODFlHBNGtZPL2lfHYAXzIAIoSb114pXO"},
+      {"\x80\x81\xfe\xff", "$2y$05$1oEIwxee1XuGXPvFYNpBLucUyUMNoFqp.CO0ft6wGNsRU0/P5lw7K"},
+      {"caf\xc3\xa9", "$2y$05$ji031Li2NH/eb.CzrApyBemAhZ1h8aj.FiOG4u7ojb6cqLv1XgL5u"},
+      /* Cost-4 vectors */
       {"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
        "$2y$04$p4/O4aX1Ew.L9T.SX7xrk.LnWU72KZ3UMmcNSslXsQrgpqytPhMyW"},
   };
 
+  static const char *versions[] = {"2a", "2b", "2y"};
+
   for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
-    char out[BCRYPT_HASH_BUF_SIZE];
-    assert(bcrypt_is_valid_hash(vectors[i].expected));
-    assert(bcrypt_hash_with_setting(vectors[i].pw, vectors[i].expected, out) == 0);
-    assert(strcmp(out, vectors[i].expected) == 0);
-    assert(bcrypt_verify(vectors[i].pw, vectors[i].expected) == true);
-    assert(bcrypt_verify("wrong-password", vectors[i].expected) == false);
+    for (size_t v = 0; v < sizeof(versions) / sizeof(versions[0]); v++) {
+      char expected[BCRYPT_HASH_BUF_SIZE];
+      char out[BCRYPT_HASH_BUF_SIZE];
+      memcpy(expected, vectors[i].expected, BCRYPT_HASH_LEN + 1);
+      expected[1] = versions[v][0];
+      expected[2] = versions[v][1];
+
+      assert(bcrypt_is_valid_hash(expected) == true);
+      assert(bcrypt_hash_with_setting(vectors[i].pw, expected, out) == 0);
+      assert(strcmp(out, expected) == 0);
+      assert(bcrypt_verify(vectors[i].pw, expected) == true);
+      assert(bcrypt_verify("wrong-password", expected) == false);
+    }
   }
 
-  /* $2b$ and $2a$ prefixes are also accepted for verification */
-  const char *hash_2b = "$2b$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW";
-  const char *hash_2a = "$2a$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW";
-  assert(bcrypt_verify("abc", hash_2b) == true);
-  assert(bcrypt_verify("abc", hash_2a) == true);
-  assert(bcrypt_verify("abd", hash_2b) == false);
+  /* Regression check for the 2011 signed-char sign-extension collision bug ($2x$ vs $2y$) */
+  char h_a3[BCRYPT_HASH_BUF_SIZE];
+  char h_ffa3[BCRYPT_HASH_BUF_SIZE];
+  const char *bug_setting = "$2y$05$CCCCCCCCCCCCCCCCCCCCC.";
+  assert(bcrypt_hash_with_setting("\xa3", bug_setting, h_a3) == 0);
+  assert(bcrypt_hash_with_setting("\xff\xff\xa3", bug_setting, h_ffa3) == 0);
+  assert(strcmp(h_a3, h_ffa3) != 0);
+  assert(strcmp(h_a3, "$2y$05$CCCCCCCCCCCCCCCCCCCCC.7uG0VCzI2bS7j6ymqJi9CdcdxiRTWNy") != 0);
+  assert(strcmp(h_ffa3, "$2y$05$CCCCCCCCCCCCCCCCCCCCC.7uG0VCzI2bS7j6ymqJi9CdcdxiRTWNy") != 0);
 
   /* Fresh salt generation */
   char fresh[BCRYPT_HASH_BUF_SIZE];
@@ -408,17 +441,37 @@ static void test_bcrypt_vectors(void) {
   assert(bcrypt_verify("other", fresh) == false);
 
   /* Passwords longer than 72 bytes must be rejected instead of silently truncated */
-  char too_long[74];
-  memset(too_long, 'A', 73);
-  too_long[73] = '\0';
-  assert(bcrypt_hash(too_long, BCRYPT_MIN_COST, fresh) == -1);
-  assert(bcrypt_verify(too_long, vectors[4].expected) == false);
+  const char *hash_72 = "$2y$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui";
+  const char *pw_73 =
+      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789X";
+  const char *pw_98 =
+      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+      "chars after 72 are ignored";
+  assert(bcrypt_hash(pw_73, BCRYPT_MIN_COST, fresh) == -1);
+  assert(bcrypt_hash_with_setting(pw_73, hash_72, fresh) == -1);
+  assert(bcrypt_verify(pw_73, hash_72) == false);
+  assert(bcrypt_hash(pw_98, BCRYPT_MIN_COST, fresh) == -1);
+  assert(bcrypt_hash_with_setting(pw_98, hash_72, fresh) == -1);
+  assert(bcrypt_verify(pw_98, hash_72) == false);
+
+  /* Cost outside [BCRYPT_MIN_COST, BCRYPT_MAX_COST] must be rejected immediately (DoS cap) */
+  const char *hash_cost15 = "$2y$15$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe";
+  const char *hash_cost31 = "$2y$31$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe";
+  assert(bcrypt_is_valid_hash(hash_cost15) == false);
+  assert(bcrypt_is_valid_hash(hash_cost31) == false);
+  assert(bcrypt_hash("pw", BCRYPT_MAX_COST + 1, fresh) == -1);
+  assert(bcrypt_hash("pw", 31, fresh) == -1);
+  assert(bcrypt_hash_with_setting("pw", hash_cost15, fresh) == -1);
+  assert(bcrypt_hash_with_setting("pw", hash_cost31, fresh) == -1);
+  assert(bcrypt_verify("pw", hash_cost15) == false);
+  assert(bcrypt_verify("pw", hash_cost31) == false);
 
   /* Malformed or non-bcrypt hashes are rejected */
   assert(bcrypt_is_valid_hash(NULL) == false);
   assert(bcrypt_is_valid_hash("plaintext") == false);
   assert(bcrypt_is_valid_hash("$apr1$7igFugJO$5ObHl5XcnNdBFWhQ67Bym0") == false);
   assert(bcrypt_is_valid_hash("$2y$03$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe") == false);
+  assert(bcrypt_is_valid_hash("$2x$05$CCCCCCCCCCCCCCCCCCCCC.7uG0VCzI2bS7j6ymqJi9CdcdxiRTWNy") == false);
   assert(bcrypt_is_valid_hash("$2y$04$short") == false);
 }
 
@@ -527,6 +580,7 @@ static void test_auth_htpasswd_and_verify(void) {
       "missing_colon\n",
       "alice:plaintext\n",
       ":$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n",
+      "alice:$2y$31$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n",
       ("alice:$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n"
        "alice:$2y$04$h5/2ei.UCcZn4ns7C5auAOgxSNxIiOX3MnSqRLlh/WI5l9hu1nxDO\n"),
   };
@@ -558,6 +612,18 @@ static void test_auth_htpasswd_and_verify(void) {
   rmdir(tmpdir);
 }
 
+/* Testing whether mem_secure_zero zeroes a buffer and safely handles NULL or zero length. */
+static void test_secure_zero(void) {
+  unsigned char buf[16];
+  memset(buf, 0xA5, sizeof(buf));
+  mem_secure_zero(buf, sizeof(buf));
+  for (size_t i = 0; i < sizeof(buf); i++) {
+    assert(buf[i] == 0);
+  }
+  mem_secure_zero(NULL, 10);
+  mem_secure_zero(buf, 0);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -575,6 +641,7 @@ int main(void) {
   test_base64_decode();
   test_auth_validation();
   test_auth_htpasswd_and_verify();
+  test_secure_zero();
 
   puts("All C unit tests passed.");
   return 0;
