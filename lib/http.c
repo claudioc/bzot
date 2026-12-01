@@ -77,6 +77,7 @@ static const char *status_reason(int status) {
     case 301: return "Moved Permanently";
     case 304: return "Not Modified";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -365,8 +366,9 @@ int http_parse_request(const char *raw, http_request_t *req) {
     }
   }
 
-  /* Scan headers for Host and If-Modified-Since */
+  /* Scan headers for Host, Authorization, and If-Modified-Since */
   bool seen_host = false;
+  bool seen_auth = false;
   const char *p = line_end + 2;
   while (*p != '\0') {
     const char *next = strstr(p, "\r\n");
@@ -402,6 +404,37 @@ int http_parse_request(const char *raw, http_request_t *req) {
       }
       memcpy(req->host, val, vlen);
       req->host[vlen] = '\0';
+      p = next + 2;
+      continue;
+    }
+
+    const char *auth_prefix = "Authorization:";
+    size_t auth_plen = 14;
+    if (hlen >= auth_plen && strncasecmp(p, auth_prefix, auth_plen) == 0) {
+      if (seen_auth) {
+        return 400; /* Reject duplicate Authorization headers */
+      }
+      seen_auth = true;
+      const char *val = p + auth_plen;
+      while (val < next && (*val == ' ' || *val == '\t')) {
+        val++;
+      }
+      const char *vend = next;
+      while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
+        vend--;
+      }
+      size_t vlen = (size_t)(vend - val);
+      if (vlen >= sizeof(req->authorization)) {
+        return 400;
+      }
+      for (size_t i = 0; i < vlen; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < 0x20 || c == 0x7F) {
+          return 400;
+        }
+      }
+      memcpy(req->authorization, val, vlen);
+      req->authorization[vlen] = '\0';
       p = next + 2;
       continue;
     }
@@ -726,6 +759,44 @@ void http_send_error(net_conn_t *conn,
   }
 }
 
+void http_send_unauthorized(net_conn_t *conn,
+                            const char *realm,
+                            bool is_head,
+                            const char *server_header) {
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
+  char srv_line[160];
+  format_server_header(server_header, srv_line, sizeof(srv_line));
+
+  const char *safe_realm = (realm != NULL && realm[0] != '\0') ? realm : "Restricted";
+  const char *body = "401 Unauthorized\n";
+  size_t blen = strlen(body);
+
+  char header[1024];
+  int hlen = snprintf(
+      header,
+      sizeof(header),
+      "HTTP/1.1 401 Unauthorized\r\n"
+      "%s%s" SECURITY_HEADERS
+      "WWW-Authenticate: Basic realm=\"%s\", charset=\"UTF-8\"\r\n"
+      "Cache-Control: private, no-store\r\n"
+      "Content-Type: text/plain; charset=utf-8\r\n"
+      "Content-Length: %zu\r\n"
+      "Connection: close\r\n"
+      "\r\n",
+      date_line,
+      srv_line,
+      safe_realm,
+      blen);
+
+  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
+    net_conn_write_all(conn, header, (size_t)hlen);
+    if (!is_head) {
+      net_conn_write_all(conn, body, blen);
+    }
+  }
+}
+
 /* Path characters that may appear literally in a URL path (RFC 3986 pchar + '/'). */
 static bool is_path_safe(unsigned char c) {
   if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
@@ -824,7 +895,8 @@ void http_send_redirect(net_conn_t *conn, const char *location, const char *serv
 int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
-                    const char *server_header) {
+                    const char *server_header,
+                    bool is_private) {
   int fd = open(file_path, O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
     int err_status = (errno == EACCES || errno == ELOOP) ? 403 : 404;
@@ -838,6 +910,9 @@ int http_serve_file(net_conn_t *conn,
     http_send_error(conn, 403, NULL, req->method == HTTP_METHOD_HEAD, server_header);
     return 403;
   }
+
+  /* Authenticated responses must never be cached by shared proxies/CDNs */
+  const char *cache_ctrl = is_private ? "private, no-store" : "public, max-age=3600";
 
   char date_line[HTTP_MAX_DATE + 16];
   format_date_header(date_line, sizeof(date_line));
@@ -858,12 +933,13 @@ int http_serve_file(net_conn_t *conn,
           "HTTP/1.1 304 Not Modified\r\n"
           "%s%s" SECURITY_HEADERS
           "Last-Modified: %s\r\n"
-          "Cache-Control: public, max-age=3600\r\n"
+          "Cache-Control: %s\r\n"
           "Connection: close\r\n"
           "\r\n",
           date_line,
           srv_line,
-          last_mod);
+          last_mod,
+          cache_ctrl);
       if (nlen > 0 && (size_t)nlen < sizeof(not_mod)) {
         net_conn_write_all(conn, not_mod, (size_t)nlen);
       }
@@ -884,14 +960,15 @@ int http_serve_file(net_conn_t *conn,
         "Content-Type: %s\r\n"
         "Content-Length: %lld\r\n"
         "Last-Modified: %s\r\n"
-        "Cache-Control: public, max-age=3600\r\n"
+        "Cache-Control: %s\r\n"
         "Connection: close\r\n"
         "\r\n",
         date_line,
         srv_line,
         mime,
         (long long)st.st_size,
-        last_mod);
+        last_mod,
+        cache_ctrl);
   } else {
     hlen = snprintf(
         header,
@@ -900,13 +977,14 @@ int http_serve_file(net_conn_t *conn,
         "%s%s" SECURITY_HEADERS
         "Content-Type: %s\r\n"
         "Content-Length: %lld\r\n"
-        "Cache-Control: public, max-age=3600\r\n"
+        "Cache-Control: %s\r\n"
         "Connection: close\r\n"
         "\r\n",
         date_line,
         srv_line,
         mime,
-        (long long)st.st_size);
+        (long long)st.st_size,
+        cache_ctrl);
   }
 
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {

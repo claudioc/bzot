@@ -16,11 +16,14 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import base64
 import concurrent.futures
 import os
+import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 import time
@@ -151,7 +154,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.4.0")
+        self.assertEqual(headers["server"], "bzot/0.5.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -440,8 +443,45 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.4.0 (+tls)" if bzot_has_tls() else "bzot 0.4.0"
+        expected = "bzot 0.5.0 (+tls)" if bzot_has_tls() else "bzot 0.5.0"
         self.assertEqual(res.stdout.strip(), expected)
+
+    # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
+    def test_auth_cli_validation(self) -> None:
+        res = subprocess.run(
+            [BZOT_BIN, "-R", "Private"], capture_output=True, text=True, timeout=2
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("-A", res.stderr)
+
+        with tempfile.NamedTemporaryFile("w") as f:
+            for bad_realm in ['bad"realm', "bad\\realm", "bad\r\nrealm"]:
+                res = subprocess.run(
+                    [BZOT_BIN, "-d", self.docroot, "-A", f.name, "-R", bad_realm],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Invalid realm", res.stderr)
+
+        res = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-A", "/nonexistent/bzot_htpasswd"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertNotEqual(res.returncode, 0)
+
+        res = subprocess.run(
+            [BZOT_BIN, "-P", "bad:user"], input="pw\n", capture_output=True, text=True, timeout=2
+        )
+        self.assertNotEqual(res.returncode, 0)
+
+        res = subprocess.run(
+            [BZOT_BIN, "-P", "alice"], input="\n", capture_output=True, text=True, timeout=2
+        )
+        self.assertNotEqual(res.returncode, 0)
 
     # Testing whether passing -c without -k fails fast with a non-zero exit code.
     def test_tls_missing_key_fails(self) -> None:
@@ -584,7 +624,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.4.0")
+        self.assertEqual(headers["server"], "bzot/0.5.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -716,6 +756,239 @@ class BzotTlsIntegrationTest(unittest.TestCase):
                 out, _ = proc.communicate(timeout=3)
             # Verify access log includes UTC timestamp and client IP
             self.assertRegex(out, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 127\.0\.0\.1 200 GET /")
+
+
+class BzotAuthIntegrationTest(unittest.TestCase):
+    # Creates an htpasswd file with bzot -P (and htpasswd when available) and starts bzot -A.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = os.path.join(cls.tmpdir.name, "www")
+        os.makedirs(os.path.join(cls.docroot, "posts"))
+        with open(os.path.join(cls.docroot, "index.html"), "wb") as f:
+            f.write(b"<h1>Protected Index</h1>\n")
+        with open(os.path.join(cls.docroot, "posts", "index.html"), "wb") as f:
+            f.write(b"<h1>Protected Posts</h1>\n")
+
+        cls.htpasswd = os.path.join(cls.tmpdir.name, "htpasswd")
+        cls.alice_old_pw = "initial-password"
+        cls.alice_new_pw = "secret:with:colons"
+        cls.bob_pw = "bob-secret-pw"
+        cls.dave_pw = "htpass_secret"
+
+        # Test stdout generation with -P alone
+        out_res = subprocess.run(
+            [BZOT_BIN, "-P", "charlie"],
+            input="charlie-pw\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        cls.stdout_hash_line = out_res.stdout.strip()
+
+        # Create htpasswd file, add bob, then update alice's password in place
+        subprocess.run(
+            [BZOT_BIN, "-P", "alice", "-A", cls.htpasswd],
+            input=cls.alice_old_pw + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        cls.created_mode = stat.S_IMODE(os.stat(cls.htpasswd).st_mode)
+
+        subprocess.run(
+            [BZOT_BIN, "-P", "bob", "-A", cls.htpasswd],
+            input=cls.bob_pw + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        subprocess.run(
+            [BZOT_BIN, "-P", "alice", "-A", cls.htpasswd],
+            input=cls.alice_new_pw + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+        # Cross-check with Apache htpasswd when available on the system
+        cls.htpasswd_bin = shutil.which("htpasswd")
+        if cls.htpasswd_bin:
+            cls.htpasswd_verify_res = subprocess.run(
+                [cls.htpasswd_bin, "-vb", cls.htpasswd, "alice", cls.alice_new_pw],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            dave_line = subprocess.check_output(
+                [cls.htpasswd_bin, "-nbB", "dave", cls.dave_pw],
+                text=True,
+                timeout=5,
+            ).strip()
+            with open(cls.htpasswd, "a", encoding="ascii") as f:
+                f.write(dave_line + "\n")
+
+        cls.port = find_free_port()
+        cls.proc = subprocess.Popen(
+            [
+                BZOT_BIN,
+                "-p", str(cls.port),
+                "-b", HOST,
+                "-d", cls.docroot,
+                "-A", cls.htpasswd,
+                "-R", "Secret Area",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                out, err = cls.proc.communicate()
+                raise RuntimeError(f"bzot auth exited early ({cls.proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, cls.port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        cls.proc.kill()
+        raise RuntimeError("Timed out waiting for bzot auth to listen")
+
+    # Testing whether bzot in Basic Auth mode shuts down cleanly and never logs secrets.
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.send_signal(signal.SIGTERM)
+        out, err = cls.proc.communicate(timeout=3)
+        cls.tmpdir.cleanup()
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"Expected clean shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
+            )
+        combined = out + err
+        for secret in [cls.alice_new_pw, cls.bob_pw, cls.dave_pw, "YWxpY2U", "Ym9i"]:
+            if secret in combined:
+                raise AssertionError(f"Sensitive credential material leaked into logs: {secret}")
+
+    def send_raw(self, payload: bytes) -> bytes:
+        with socket.create_connection((HOST, self.port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    def auth_header(self, user: str, password: str, scheme: str = "Basic") -> bytes:
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        return f"Authorization: {scheme} {token}\r\n".encode("ascii")
+
+    # Testing whether bzot -P creates mode 0600 files, stdout hashes, and htpasswd-compatible hashes.
+    def test_passwd_tool_and_htpasswd_interop(self) -> None:
+        self.assertEqual(self.created_mode, 0o600)
+        self.assertTrue(self.stdout_hash_line.startswith("charlie:$2y$10$"))
+        self.assertEqual(len(self.stdout_hash_line.split(":", 1)[1]), 60)
+        if self.htpasswd_bin:
+            self.assertEqual(
+                self.htpasswd_verify_res.returncode,
+                0,
+                msg=f"htpasswd failed to verify bzot hash: {self.htpasswd_verify_res.stderr}",
+            )
+
+    # Testing whether unauthenticated requests receive 401 without revealing 301 or 404 paths.
+    def test_unauthenticated_returns_401_everywhere(self) -> None:
+        for path in [b"/", b"/posts", b"/nonexistent"]:
+            with self.subTest(path=path):
+                status, headers, body = parse_response(
+                    self.send_raw(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 401 Unauthorized")
+                self.assertEqual(
+                    headers.get("www-authenticate"),
+                    'Basic realm="Secret Area", charset="UTF-8"',
+                )
+                self.assertEqual(headers.get("cache-control"), "private, no-store")
+                self.assertEqual(headers.get("server"), "bzot/0.5.0")
+                self.assertEqual(headers.get("x-frame-options"), "DENY")
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertIn("date", headers)
+                self.assertEqual(body, b"401 Unauthorized\n")
+
+        status_head, headers_head, body_head = parse_response(
+            self.send_raw(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status_head, "HTTP/1.1 401 Unauthorized")
+        self.assertEqual(headers_head.get("www-authenticate"), 'Basic realm="Secret Area", charset="UTF-8"')
+        self.assertEqual(body_head, b"")
+
+    # Testing whether wrong passwords, old passwords, unknown users, and bad headers return 401.
+    def test_invalid_credentials_return_401(self) -> None:
+        bad_headers = [
+            self.auth_header("alice", self.alice_old_pw),
+            self.auth_header("alice", "wrong"),
+            self.auth_header("nobody", "anything"),
+            b"Authorization: Bearer some-token\r\n",
+            b"Authorization: Basic !!!not-base64!!!\r\n",
+        ]
+        for hdr in bad_headers:
+            with self.subTest(hdr=hdr):
+                status, _, _ = parse_response(
+                    self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n" + hdr + b"\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 401 Unauthorized")
+
+    # Testing whether valid credentials (from bzot -P and htpasswd -nbB) succeed with private caching.
+    def test_valid_credentials_and_private_cache(self) -> None:
+        creds = [
+            ("alice", self.alice_new_pw, "Basic"),
+            ("alice", self.alice_new_pw, "basic"),
+            ("bob", self.bob_pw, "Basic"),
+        ]
+        if self.htpasswd_bin:
+            creds.append(("dave", self.dave_pw, "Basic"))
+
+        for user, pw, scheme in creds:
+            with self.subTest(user=user, scheme=scheme):
+                status, headers, body = parse_response(
+                    self.send_raw(
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\n"
+                        + self.auth_header(user, pw, scheme=scheme)
+                        + b"\r\n"
+                    )
+                )
+                self.assertEqual(status, "HTTP/1.1 200 OK")
+                self.assertEqual(headers.get("cache-control"), "private, no-store")
+                self.assertEqual(body, b"<h1>Protected Index</h1>\n")
+
+    # Testing whether authenticated If-Modified-Since returns 304 with private, no-store caching.
+    def test_authenticated_if_modified_since_304(self) -> None:
+        hdr = self.auth_header("alice", self.alice_new_pw)
+        _, headers, _ = parse_response(
+            self.send_raw(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n" + hdr + b"\r\n")
+        )
+        last_mod = headers["last-modified"].encode("ascii")
+        status, headers_304, body = parse_response(
+            self.send_raw(
+                b"GET /index.html HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                + hdr
+                + b"If-Modified-Since: "
+                + last_mod
+                + b"\r\n\r\n"
+            )
+        )
+        self.assertEqual(status, "HTTP/1.1 304 Not Modified")
+        self.assertEqual(headers_304.get("cache-control"), "private, no-store")
+        self.assertEqual(body, b"")
+
+    # Testing whether duplicate Authorization headers are rejected with 400 Bad Request.
+    def test_duplicate_authorization_returns_400(self) -> None:
+        h1 = self.auth_header("alice", self.alice_new_pw)
+        h2 = self.auth_header("bob", self.bob_pw)
+        status, _, _ = parse_response(
+            self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n" + h1 + h2 + b"\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 400 Bad Request")
 
 
 if __name__ == "__main__":

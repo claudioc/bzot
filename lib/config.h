@@ -38,6 +38,8 @@ typedef struct {
   const char *tls_cert;
   const char *tls_key;
   const char *tls_client_ca;
+  const char *auth_file;
+  const char *auth_realm;
   const char *user;
 } bzot_config_t;
 
@@ -50,6 +52,8 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .tls_cert = NULL,
     .tls_key = NULL,
     .tls_client_ca = NULL,
+    .auth_file = NULL,
+    .auth_realm = "Restricted",
     .user = NULL,
 };
 

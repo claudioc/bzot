@@ -64,15 +64,45 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.4.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.5.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
+- `-A <auth_file>`: Enable HTTP Basic Auth using an `htpasswd`-format bcrypt file
+- `-R <realm>`: HTTP Basic Auth realm (default: `Restricted`, requires `-A`)
+- `-P <user>`: Generate a bcrypt hash (`$2y$10$...`) for `<user>` and write/update the `-A` file (or print `user:hash` to stdout if `-A` is omitted)
 - `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
 Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
+
+### Basic Authentication
+
+`bzot` supports HTTP Basic Authentication (`RFC 7617`) using standard Apache `htpasswd` bcrypt files (`$2y$`, `$2b$`, `$2a$`), compatible with `htpasswd -B` and `nginx`.
+
+Generate a new `htpasswd` file (mode `0600`) or add/update a user in place with `bzot` itself:
+
+```sh
+# Prompt interactively and write/update /etc/bzot/htpasswd
+sudo ./bzot -P alice -A /etc/bzot/htpasswd
+
+# Or print a user:hash line to stdout (or pipe a password on stdin)
+./bzot -P alice
+```
+
+Start `bzot` with authentication enabled:
+
+```sh
+./bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -A /etc/bzot/htpasswd -R "My Site" -u www-data
+```
+
+Security notes:
+
+- Always serve Basic Auth over HTTPS (`-c`/`-k` or a TLS-terminating reverse proxy), since Basic Auth sends base64-encoded credentials on every request.
+- `bzot` loads the `-A` file before dropping privileges (`-u`), so `/etc/bzot/htpasswd` can remain `chmod 600` owned by `root`.
+- Authenticated responses (`401`, `200`, `304`) emit `Cache-Control: private, no-store` so shared proxies and CDNs never cache protected content.
+- Credentials are verified in constant time (with a dummy bcrypt check on unknown users to prevent user enumeration).
 
 ### Static Serving Behavior
 
@@ -177,3 +207,4 @@ Also[segmentation fault]
 - [x] Unit and integration test suite
 - [x] Parse HTTP/1.1 requests and serve static files
 - [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide
+- [x] HTTP Basic Authentication (`htpasswd` bcrypt compatibility and `bzot -P` hash generator)

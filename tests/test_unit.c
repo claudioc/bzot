@@ -17,6 +17,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include "lib/auth.h"
+#include "lib/bcrypt.h"
 #include "lib/http.h"
 #include "lib/net.h"
 
@@ -147,12 +149,21 @@ static void test_parse_request(void) {
 
   assert(http_parse_request("GET /posts/hello%20world.html?v=2#top HTTP/1.1\r\n"
                             "Host: example.com\r\n"
+                            "Authorization: Basic dXNlcjpwYXNz\r\n"
                             "if-modified-since: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n",
                             &req) == 0);
   assert(req.method == HTTP_METHOD_GET);
   assert(strcmp(req.path, "/posts/hello world.html") == 0);
   assert(strcmp(req.host, "example.com") == 0);
+  assert(strcmp(req.authorization, "Basic dXNlcjpwYXNz") == 0);
   assert(strcmp(req.if_modified_since, "Sun, 06 Nov 1994 08:49:37 GMT") == 0);
+
+  /* Duplicate Authorization headers must be rejected with 400 */
+  assert(http_parse_request("GET / HTTP/1.1\r\n"
+                            "Host: example.com\r\n"
+                            "Authorization: Basic YTp0\r\n"
+                            "Authorization: Basic Yjp0\r\n\r\n",
+                            &req) == 400);
 
   /* HTTP/1.0 does not require a Host header */
   assert(http_parse_request("HEAD /index.html HTTP/1.0\r\n\r\n", &req) == 0);
@@ -356,6 +367,180 @@ static void test_resolve_path(void) {
   rmdir(root_real);
 }
 
+/* Testing whether bcrypt computes htpasswd-compatible hashes, verifies passwords, and rejects invalid inputs. */
+static void test_bcrypt_vectors(void) {
+  static const struct {
+    const char *pw;
+    const char *expected;
+  } vectors[] = {
+      {"", "$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe"},
+      {"a", "$2y$04$h5/2ei.UCcZn4ns7C5auAOgxSNxIiOX3MnSqRLlh/WI5l9hu1nxDO"},
+      {"abc", "$2y$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW"},
+      {"abcdefghijklmnopqrstuvwxyz",
+       "$2y$04$OJkvc8unsOugC6V1ovVPu.vAEfuiVilFtmHorrrhJb.Mrq1rEmxb."},
+      {"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+       "$2y$04$p4/O4aX1Ew.L9T.SX7xrk.LnWU72KZ3UMmcNSslXsQrgpqytPhMyW"},
+  };
+
+  for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+    char out[BCRYPT_HASH_BUF_SIZE];
+    assert(bcrypt_is_valid_hash(vectors[i].expected));
+    assert(bcrypt_hash_with_setting(vectors[i].pw, vectors[i].expected, out) == 0);
+    assert(strcmp(out, vectors[i].expected) == 0);
+    assert(bcrypt_verify(vectors[i].pw, vectors[i].expected) == true);
+    assert(bcrypt_verify("wrong-password", vectors[i].expected) == false);
+  }
+
+  /* $2b$ and $2a$ prefixes are also accepted for verification */
+  const char *hash_2b = "$2b$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW";
+  const char *hash_2a = "$2a$04$p2mf6V0P4iCG7tNf6bf43OfcZVUhevF7TXyXvCvELi9NjUR0RvZEW";
+  assert(bcrypt_verify("abc", hash_2b) == true);
+  assert(bcrypt_verify("abc", hash_2a) == true);
+  assert(bcrypt_verify("abd", hash_2b) == false);
+
+  /* Fresh salt generation */
+  char fresh[BCRYPT_HASH_BUF_SIZE];
+  assert(bcrypt_hash("my-secret", BCRYPT_MIN_COST, fresh) == 0);
+  assert(strncmp(fresh, "$2y$04$", 7) == 0);
+  assert(bcrypt_is_valid_hash(fresh) == true);
+  assert(bcrypt_verify("my-secret", fresh) == true);
+  assert(bcrypt_verify("other", fresh) == false);
+
+  /* Passwords longer than 72 bytes must be rejected instead of silently truncated */
+  char too_long[74];
+  memset(too_long, 'A', 73);
+  too_long[73] = '\0';
+  assert(bcrypt_hash(too_long, BCRYPT_MIN_COST, fresh) == -1);
+  assert(bcrypt_verify(too_long, vectors[4].expected) == false);
+
+  /* Malformed or non-bcrypt hashes are rejected */
+  assert(bcrypt_is_valid_hash(NULL) == false);
+  assert(bcrypt_is_valid_hash("plaintext") == false);
+  assert(bcrypt_is_valid_hash("$apr1$7igFugJO$5ObHl5XcnNdBFWhQ67Bym0") == false);
+  assert(bcrypt_is_valid_hash("$2y$03$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe") == false);
+  assert(bcrypt_is_valid_hash("$2y$04$short") == false);
+}
+
+/* Testing whether auth_base64_decode handles RFC 4648 vectors and rejects malformed/non-canonical encodings. */
+static void test_base64_decode(void) {
+  unsigned char out[32];
+  size_t out_len = 99;
+
+  assert(auth_base64_decode("", out, sizeof(out), &out_len) == 0 && out_len == 0);
+  assert(auth_base64_decode("Zg==", out, sizeof(out), &out_len) == 0 && out_len == 1 &&
+         memcmp(out, "f", 1) == 0);
+  assert(auth_base64_decode("Zm8=", out, sizeof(out), &out_len) == 0 && out_len == 2 &&
+         memcmp(out, "fo", 2) == 0);
+  assert(auth_base64_decode("Zm9v", out, sizeof(out), &out_len) == 0 && out_len == 3 &&
+         memcmp(out, "foo", 3) == 0);
+  assert(auth_base64_decode("dXNlcjpwYXNz", out, sizeof(out), &out_len) == 0 && out_len == 9 &&
+         memcmp(out, "user:pass", 9) == 0);
+
+  assert(auth_base64_decode("abc", out, sizeof(out), &out_len) == -1);
+  assert(auth_base64_decode("ab$d", out, sizeof(out), &out_len) == -1);
+  assert(auth_base64_decode("Zg=a", out, sizeof(out), &out_len) == -1);
+  assert(auth_base64_decode("Zg==AAAA", out, sizeof(out), &out_len) == -1);
+  assert(auth_base64_decode("Zh==", out, sizeof(out), &out_len) == -1); /* non-zero pad bits */
+  assert(auth_base64_decode("Zm9=", out, sizeof(out), &out_len) == -1); /* non-zero pad bits */
+  assert(auth_base64_decode("Zm9v", out, 2, &out_len) == -1);          /* overflow */
+}
+
+/* Testing whether auth_validate_realm and auth_validate_username reject unsafe characters and lengths. */
+static void test_auth_validation(void) {
+  assert(auth_validate_realm("Restricted") == true);
+  assert(auth_validate_realm("My Blog 123") == true);
+  assert(auth_validate_realm(NULL) == false);
+  assert(auth_validate_realm("") == false);
+  assert(auth_validate_realm("bad\"quote") == false);
+  assert(auth_validate_realm("bad\\slash") == false);
+  assert(auth_validate_realm("bad\r\nline") == false);
+
+  char long_realm[AUTH_MAX_REALM_LEN + 2];
+  memset(long_realm, 'R', AUTH_MAX_REALM_LEN + 1);
+  long_realm[AUTH_MAX_REALM_LEN + 1] = '\0';
+  assert(auth_validate_realm(long_realm) == false);
+
+  assert(auth_validate_username("alice") == true);
+  assert(auth_validate_username("alice.bob_1@site") == true);
+  assert(auth_validate_username(NULL) == false);
+  assert(auth_validate_username("") == false);
+  assert(auth_validate_username("bad:user") == false);
+  assert(auth_validate_username("bad user") == false);
+  assert(auth_validate_username("bad\nuser") == false);
+}
+
+/* Testing whether htpasswd files can be created/updated atomically, loaded, and verified safely. */
+static void test_auth_htpasswd_and_verify(void) {
+  char tmp_template[] = "/tmp/bzot_auth_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+
+  char htpath[PATH_MAX + 32];
+  assert((size_t)snprintf(htpath, sizeof(htpath), "%s/htpasswd", tmpdir) < sizeof(htpath));
+
+  /* Seed with a comment and blank line before upserting users */
+  FILE *f = fopen(htpath, "w");
+  assert(f != NULL);
+  fputs("# comment line\n\n", f);
+  fclose(f);
+
+  char hash_alice1[BCRYPT_HASH_BUF_SIZE];
+  char hash_alice2[BCRYPT_HASH_BUF_SIZE];
+  char hash_bob[BCRYPT_HASH_BUF_SIZE];
+  assert(bcrypt_hash("oldpass", BCRYPT_MIN_COST, hash_alice1) == 0);
+  assert(bcrypt_hash("p:a:s:s", BCRYPT_MIN_COST, hash_alice2) == 0);
+  assert(bcrypt_hash("bobpass", BCRYPT_MIN_COST, hash_bob) == 0);
+
+  bool updated = true;
+  assert(auth_upsert_user(htpath, "alice", hash_alice1, &updated) == 0);
+  assert(updated == false);
+  assert(auth_upsert_user(htpath, "bob", hash_bob, &updated) == 0);
+  assert(updated == false);
+  assert(auth_upsert_user(htpath, "alice", hash_alice2, &updated) == 0);
+  assert(updated == true);
+
+  auth_store_t *store = auth_load(htpath);
+  assert(store != NULL);
+
+  /* alice:p:a:s:s -> YWxpY2U6cDphOnM6cw== ; alice:oldpass -> YWxpY2U6b2xkcGFzcw== */
+  assert(auth_verify_header(store, "Basic YWxpY2U6cDphOnM6cw==") == true);
+  assert(auth_verify_header(store, "basic   YWxpY2U6cDphOnM6cw==  ") == true);
+  /* bob:bobpass -> Ym9iOmJvYnBhc3M= */
+  assert(auth_verify_header(store, "Basic Ym9iOmJvYnBhc3M=") == true);
+
+  assert(auth_verify_header(store, "Basic YWxpY2U6b2xkcGFzcw==") == false);
+  assert(auth_verify_header(store, "Basic dW5rbm93bjpwYXNz") == false);
+  assert(auth_verify_header(store, "") == false);
+  assert(auth_verify_header(store, NULL) == false);
+  assert(auth_verify_header(store, "Bearer abcdef") == false);
+  assert(auth_verify_header(store, "Basic not-base64!") == false);
+  assert(auth_verify_header(store, "Basic YWxpY2U6cDAAE=") == false); /* embedded NUL */
+  assert(auth_verify_header(store, "Basic YWxpY2U=") == false);     /* missing ':' */
+  assert(auth_verify_header(store, "Basic OnBhc3M=") == false);     /* empty username */
+
+  auth_free(store);
+
+  /* Malformed htpasswd files must fail auth_load() */
+  const char *bad_contents[] = {
+      "# only comments\n\n",
+      "missing_colon\n",
+      "alice:plaintext\n",
+      ":$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n",
+      ("alice:$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n"
+       "alice:$2y$04$h5/2ei.UCcZn4ns7C5auAOgxSNxIiOX3MnSqRLlh/WI5l9hu1nxDO\n"),
+  };
+  for (size_t i = 0; i < sizeof(bad_contents) / sizeof(bad_contents[0]); i++) {
+    f = fopen(htpath, "w");
+    assert(f != NULL);
+    fputs(bad_contents[i], f);
+    fclose(f);
+    assert(auth_load(htpath) == NULL);
+  }
+
+  unlink(htpath);
+  rmdir(tmpdir);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -369,6 +554,10 @@ int main(void) {
   test_mime_type();
   test_http_date();
   test_resolve_path();
+  test_bcrypt_vectors();
+  test_base64_decode();
+  test_auth_validation();
+  test_auth_htpasswd_and_verify();
 
   puts("All C unit tests passed.");
   return 0;

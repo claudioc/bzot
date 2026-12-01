@@ -52,7 +52,7 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 
 ## Phase 4: Replace nginx (Config, Virtual Hosts, Basic Auth & Reverse Proxy)
 - [ ] Simple config file (`bzot.conf`, overridden by CLI flags) supporting multiple virtual hosts (`Host:` routing), static docroots, `301` redirects (e.g. `cica.li` -> `claudio.cica.li`), and path-prefix rules
-- [ ] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header)
+- [x] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header, `htpasswd` bcrypt compatibility, `bzot -P`)
 - [ ] Reverse proxy (`proxy_pass`): forward HTTP requests/bodies to local upstreams with `X-Forwarded-For` / `X-Forwarded-Proto` and stream responses back
 - [ ] Optional SNI support in `lib/tls.c` if serving multiple unrelated domains with separate certificates
 

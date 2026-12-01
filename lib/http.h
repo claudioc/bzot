@@ -29,6 +29,7 @@
 #define HTTP_MAX_PATH 2048
 #define HTTP_MAX_DATE 128
 #define HTTP_MAX_HOST 256
+#define HTTP_MAX_AUTH 1024
 
 /*
  * Worst-case size of a redirect Location built by http_build_location():
@@ -49,6 +50,7 @@ typedef struct {
   char query[HTTP_MAX_PATH]; /* raw (still percent-encoded) query, without '?' */
   char host[HTTP_MAX_HOST];
   char if_modified_since[HTTP_MAX_DATE];
+  char authorization[HTTP_MAX_AUTH];
 } http_request_t;
 
 /*
@@ -100,6 +102,15 @@ void http_send_error(net_conn_t *conn,
                      const char *server_header);
 
 /*
+ * Sends a 401 Unauthorized response with a WWW-Authenticate: Basic header for
+ * realm and Cache-Control: private, no-store.
+ */
+void http_send_unauthorized(net_conn_t *conn,
+                            const char *realm,
+                            bool is_head,
+                            const char *server_header);
+
+/*
  * Builds a safe "<path>/[?query]" redirect target for directory requests.
  * Collapses leading slashes (so "//host" can never become a protocol-relative
  * URL), percent-encodes the decoded path, and appends the raw query string.
@@ -113,12 +124,15 @@ void http_send_redirect(net_conn_t *conn, const char *location, const char *serv
 /*
  * Serves a resolved regular file over conn, handling If-Modified-Since (304),
  * HEAD requests (headers only), and chunked streaming for GET requests.
+ * When is_private is true, emits Cache-Control: private, no-store so shared
+ * caches/CDNs do not store authenticated content.
  * Includes a Server header when server_header is non-NULL.
  * Returns the HTTP status code sent (200, 304, 403, or 404).
  */
 int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
-                    const char *server_header);
+                    const char *server_header,
+                    bool is_private);
 
 #endif /* BZOT_HTTP_H */

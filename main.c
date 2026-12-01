@@ -18,6 +18,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include "lib/auth.h"
+#include "lib/bcrypt.h"
 #include "lib/config.h"
 #include "lib/http.h"
 #include "lib/net.h"
@@ -40,6 +42,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -221,7 +224,8 @@ static bool drop_privileges(const char *username) {
 static void print_usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
-          "[-c cert.pem -k key.pem [-a client_ca.pem]] [-u user] [-v] [-h]\n"
+          "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
+          "[-P user] [-u user] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -230,6 +234,9 @@ static void print_usage(const char *prog) {
           "  -k key.pem    TLS private key file in PEM format (required with -c)\n"
           "  -a ca.pem     Require TLS client certs signed by this CA (mutual TLS,\n"
           "                e.g. Cloudflare Authenticated Origin Pulls)\n"
+          "  -A auth_file  Enable HTTP Basic Auth using an htpasswd-format bcrypt file\n"
+          "  -R realm      HTTP Basic Auth realm (default: %s, requires -A)\n"
+          "  -P user       Generate a bcrypt hash for user (writes to -A file or stdout)\n"
           "  -u user       Drop privileges to this user after binding socket\n"
           "                (required when started as root)\n"
           "  -v            Print version and exit\n"
@@ -238,7 +245,135 @@ static void print_usage(const char *prog) {
           BZOT_DEFAULT_CONFIG.port,
           BZOT_DEFAULT_CONFIG.docroot,
           BZOT_DEFAULT_CONFIG.bind_addr,
-          BZOT_DEFAULT_CONFIG.server_identity);
+          BZOT_DEFAULT_CONFIG.server_identity,
+          BZOT_DEFAULT_CONFIG.auth_realm);
+}
+
+/* Overwrites a stack password buffer via volatile pointer. */
+static void wipe_secret(void *buf, size_t len) {
+  volatile unsigned char *p = (volatile unsigned char *)buf;
+  while (len-- > 0) {
+    *p++ = 0;
+  }
+}
+
+/*
+ * Reads one password line from stdin into buf (max BCRYPT_MAX_PASSWORD_LEN),
+ * disabling terminal echo when reading interactively.
+ */
+static bool read_password_input(const char *prompt,
+                                char *buf,
+                                size_t buf_size,
+                                bool is_tty) {
+  struct termios old_term;
+  bool echo_disabled = false;
+
+  if (is_tty) {
+    fprintf(stderr, "%s", prompt);
+    fflush(stderr);
+    if (tcgetattr(STDIN_FILENO, &old_term) == 0) {
+      struct termios no_echo = old_term;
+      no_echo.c_lflag &= ~(tcflag_t)ECHO;
+      if (tcsetattr(STDIN_FILENO, TCSANOW, &no_echo) == 0) {
+        echo_disabled = true;
+      }
+    }
+  }
+
+  bool read_ok = (fgets(buf, (int)buf_size, stdin) != NULL);
+
+  if (echo_disabled) {
+    tcsetattr(STDIN_FILENO, TCSANOW, &old_term);
+    fputc('\n', stderr);
+  }
+
+  if (!read_ok) {
+    return false;
+  }
+
+  size_t len = strlen(buf);
+  /* If fgets filled the buffer without seeing '\n', reject excessively long input */
+  if (len == buf_size - 1 && buf[len - 1] != '\n') {
+    fprintf(stderr, "Password exceeds maximum length (%d bytes)\n", BCRYPT_MAX_PASSWORD_LEN);
+    return false;
+  }
+
+  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+    buf[--len] = '\0';
+  }
+
+  if (len == 0) {
+    fprintf(stderr, "Password must not be empty\n");
+    return false;
+  }
+  if (len > BCRYPT_MAX_PASSWORD_LEN) {
+    fprintf(stderr, "Password exceeds maximum length (%d bytes)\n", BCRYPT_MAX_PASSWORD_LEN);
+    return false;
+  }
+  return true;
+}
+
+/*
+ * Runs `bzot -P <username>` password-generation mode: prompts for a password
+ * (or reads from piped stdin), generates a $2y$ bcrypt hash, and either writes
+ * it to auth_file via auth_upsert_user() or prints `username:hash` to stdout.
+ */
+static int run_passwd_mode(const char *username, const char *auth_file) {
+  if (!auth_validate_username(username)) {
+    fprintf(stderr,
+            "Invalid username: must be 1..%d printable non-whitespace ASCII chars without ':'\n",
+            AUTH_MAX_USER_LEN);
+    return EXIT_FAILURE;
+  }
+
+  char pw1[BCRYPT_MAX_PASSWORD_LEN + 16];
+  char pw2[BCRYPT_MAX_PASSWORD_LEN + 16];
+  memset(pw1, 0, sizeof(pw1));
+  memset(pw2, 0, sizeof(pw2));
+
+  bool is_tty = (isatty(STDIN_FILENO) == 1);
+  if (!read_password_input("New password: ", pw1, sizeof(pw1), is_tty)) {
+    wipe_secret(pw1, sizeof(pw1));
+    return EXIT_FAILURE;
+  }
+
+  if (is_tty) {
+    if (!read_password_input("Confirm password: ", pw2, sizeof(pw2), true)) {
+      wipe_secret(pw1, sizeof(pw1));
+      wipe_secret(pw2, sizeof(pw2));
+      return EXIT_FAILURE;
+    }
+    if (strcmp(pw1, pw2) != 0) {
+      fprintf(stderr, "Passwords do not match\n");
+      wipe_secret(pw1, sizeof(pw1));
+      wipe_secret(pw2, sizeof(pw2));
+      return EXIT_FAILURE;
+    }
+  }
+
+  char hash_out[BCRYPT_HASH_BUF_SIZE];
+  int rc = bcrypt_hash(pw1, BCRYPT_DEFAULT_COST, hash_out);
+  wipe_secret(pw1, sizeof(pw1));
+  wipe_secret(pw2, sizeof(pw2));
+
+  if (rc != 0) {
+    fprintf(stderr, "Failed to generate bcrypt hash\n");
+    return EXIT_FAILURE;
+  }
+
+  if (auth_file != NULL) {
+    bool updated = false;
+    if (auth_upsert_user(auth_file, username, hash_out, &updated) != 0) {
+      wipe_secret(hash_out, sizeof(hash_out));
+      return EXIT_FAILURE;
+    }
+    printf("%s user '%s' in %s\n", updated ? "Updated" : "Added", username, auth_file);
+  } else {
+    printf("%s:%s\n", username, hash_out);
+  }
+
+  wipe_secret(hash_out, sizeof(hash_out));
+  return EXIT_SUCCESS;
 }
 
 /* Writes a single-line UTC access log entry to stdout (suitable for journald). */
@@ -261,14 +396,17 @@ static void access_log(const char *client_ip, int status, const char *method, co
 /*
  * Handles a single client connection: applies I/O timeouts, runs the TLS
  * handshake if enabled, reads HTTP request headers up to MAX_REQUEST_SIZE,
- * rejects oversized headers with 431, parses the request, resolves the target
- * path safely inside docroot_real, and serves the static file or error.
+ * rejects oversized headers with 431, parses the request, enforces Basic Auth
+ * when configured, resolves the target path safely inside docroot_real, and
+ * serves the static file or error.
  */
 static void handle_connection(int sockfd,
                               const char *client_ip,
                               const char *docroot_real,
                               const char *server_header,
-                              tls_ctx_t *tls_ctx) {
+                              tls_ctx_t *tls_ctx,
+                              const auth_store_t *auth_store,
+                              const char *auth_realm) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
   set_deadline(REQUEST_DEADLINE_SEC);
 
@@ -337,6 +475,15 @@ static void handle_connection(int sockfd,
   }
 
   const char *method_str = (req.method == HTTP_METHOD_HEAD) ? "HEAD" : "GET";
+
+  /* Verify Basic Auth before path resolution so unauthenticated callers cannot probe paths */
+  if (auth_store != NULL && !auth_verify_header(auth_store, req.authorization)) {
+    http_send_unauthorized(&conn, auth_realm, req.method == HTTP_METHOD_HEAD, server_header);
+    access_log(client_ip, 401, method_str, req.path);
+    net_conn_close(&conn);
+    return;
+  }
+
   char resolved_path[PATH_MAX];
   bool needs_redirect = false;
   int status = http_resolve_path(
@@ -351,7 +498,7 @@ static void handle_connection(int sockfd,
       http_send_error(&conn, status, NULL, req.method == HTTP_METHOD_HEAD, server_header);
     }
   } else if (status == 200) {
-    status = http_serve_file(&conn, resolved_path, &req, server_header);
+    status = http_serve_file(&conn, resolved_path, &req, server_header, auth_store != NULL);
   } else {
     http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
   }
@@ -362,9 +509,11 @@ static void handle_connection(int sockfd,
 
 int main(int argc, char **argv) {
   bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
+  const char *passwd_user = NULL;
+  bool realm_set = false;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:u:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:vh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -412,6 +561,16 @@ int main(int argc, char **argv) {
       case 'a':
         cfg.tls_client_ca = optarg;
         break;
+      case 'A':
+        cfg.auth_file = optarg;
+        break;
+      case 'R':
+        cfg.auth_realm = optarg;
+        realm_set = true;
+        break;
+      case 'P':
+        passwd_user = optarg;
+        break;
       case 'u':
         cfg.user = optarg;
         break;
@@ -427,12 +586,26 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (passwd_user != NULL) {
+    return run_passwd_mode(passwd_user, cfg.auth_file);
+  }
+
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
     fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
     return EXIT_FAILURE;
   }
   if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
     fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
+    return EXIT_FAILURE;
+  }
+  if (realm_set && cfg.auth_file == NULL) {
+    fprintf(stderr, "-R <realm> requires -A <auth_file>\n");
+    return EXIT_FAILURE;
+  }
+  if (cfg.auth_file != NULL && !auth_validate_realm(cfg.auth_realm)) {
+    fprintf(stderr,
+            "Invalid realm: must be 1..%d printable ASCII chars without '\"' or '\\\\'\n",
+            AUTH_MAX_REALM_LEN);
     return EXIT_FAILURE;
   }
 
@@ -457,8 +630,8 @@ int main(int argc, char **argv) {
   }
 
   /*
-   * Load TLS cert & private key before dropping privileges, since private keys
-   * are often mode 0600 owned by root.
+   * Load TLS cert/private key and Basic Auth credentials before dropping
+   * privileges, since both files are typically mode 0600 owned by root.
    */
   tls_ctx_t *tls_ctx = NULL;
   if (cfg.tls_cert != NULL) {
@@ -468,8 +641,18 @@ int main(int argc, char **argv) {
     }
   }
 
+  auth_store_t *auth_store = NULL;
+  if (cfg.auth_file != NULL) {
+    auth_store = auth_load(cfg.auth_file);
+    if (auth_store == NULL) {
+      tls_shutdown(tls_ctx);
+      return EXIT_FAILURE;
+    }
+  }
+
   if (!setup_signals()) {
     fprintf(stderr, "Failed to setup signal handlers: %s\n", strerror(errno));
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
@@ -477,6 +660,7 @@ int main(int argc, char **argv) {
   int server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_sockfd == -1) {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
@@ -495,6 +679,7 @@ int main(int argc, char **argv) {
   if (inet_pton(AF_INET, cfg.bind_addr, &server.sin_addr) != 1) {
     fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
     close(server_sockfd);
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
@@ -502,6 +687,7 @@ int main(int argc, char **argv) {
   if (bind(server_sockfd, (struct sockaddr *)&server, sizeof(server)) == -1) {
     fprintf(stderr, "Bind failed on %s:%d: %s\n", cfg.bind_addr, cfg.port, strerror(errno));
     close(server_sockfd);
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
@@ -509,24 +695,27 @@ int main(int argc, char **argv) {
   if (listen(server_sockfd, LISTEN_BACKLOG) == -1) {
     fprintf(stderr, "Listen failed on endpoint socket: %s\n", strerror(errno));
     close(server_sockfd);
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
-  /* Drop root privileges after privileged bind() and TLS key loading */
+  /* Drop root privileges after privileged bind(), TLS key loading, and auth loading */
   if (cfg.user != NULL && !drop_privileges(cfg.user)) {
     close(server_sockfd);
+    auth_free(auth_store);
     tls_shutdown(tls_ctx);
     return EXIT_FAILURE;
   }
 
-  printf("bzot %s serving %s on %s://%s:%d%s...\n",
+  printf("bzot %s serving %s on %s://%s:%d%s%s...\n",
          BZOT_VERSION,
          docroot_real,
          tls_ctx ? "https" : "http",
          cfg.bind_addr,
          cfg.port,
-         cfg.tls_client_ca ? " (client certificates required)" : "");
+         cfg.tls_client_ca ? " (client certificates required)" : "",
+         auth_store ? " (basic auth enabled)" : "");
   fflush(stdout);
 
   time_t last_accept_error_log = 0;
@@ -604,7 +793,8 @@ int main(int argc, char **argv) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
       setup_worker_deadline();
       close(server_sockfd);
-      handle_connection(client_sockfd, client_ip, docroot_real, server_header, tls_ctx);
+      handle_connection(
+          client_sockfd, client_ip, docroot_real, server_header, tls_ctx, auth_store, cfg.auth_realm);
       _exit(0);
     } else {
       active_workers++;
@@ -612,11 +802,13 @@ int main(int argc, char **argv) {
       close(client_sockfd);
     }
 #else
-    handle_connection(client_sockfd, client_ip, docroot_real, server_header, tls_ctx);
+    handle_connection(
+        client_sockfd, client_ip, docroot_real, server_header, tls_ctx, auth_store, cfg.auth_realm);
 #endif
   }
 
   close(server_sockfd);
+  auth_free(auth_store);
   tls_shutdown(tls_ctx);
   puts("bzot shutting down.");
   return EXIT_SUCCESS;

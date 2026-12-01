@@ -2,6 +2,19 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.5.0 - 2026-12-01
+
+### Features
+- **HTTP Basic Authentication (`-A`, `-R`)**: Protect the served site with RFC 7617 Basic Auth backed by an Apache `htpasswd`-compatible bcrypt file (`$2y$`, `$2b$`, `$2a$`), returning `401 Unauthorized` with `WWW-Authenticate: Basic realm="...", charset="UTF-8"`.
+- **Built-in password tool (`-P`)**: Generate `$2y$10$` bcrypt hashes directly with `bzot -P <user>` (prints to stdout) or `bzot -P <user> -A <file>` (creates mode-`0600` file or atomically updates existing entries via `mkstemp`/`fsync`/`rename`).
+- **Self-contained bcrypt & auth modules (`lib/bcrypt.h`, `lib/bcrypt.c`, `lib/auth.h`, `lib/auth.c`)**: Zero external dependencies (works identically with `TLS=1` and `TLS=0`), strict RFC 4648 Base64 decoding, constant-time username/password checks, dummy bcrypt verification on unknown users, and `secure_zero()` cleanup.
+
+### Security
+- Verify Basic Auth credentials before resolving paths so unauthenticated callers cannot probe for `301`/`403`/`404` responses.
+- Emit `Cache-Control: private, no-store` on `401` and all authenticated `200`/`304` responses so shared caches/CDNs never cache protected content.
+- Load the `-A` file before `-u` privilege dropping so credential files can stay `chmod 600` owned by `root`.
+- Reject duplicate `Authorization` headers (`400 Bad Request`) and invalid `-R` realm characters (`"` or `\`).
+
 ## 0.4.0 - 2026-11-29
 
 ### Security
