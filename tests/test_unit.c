@@ -24,6 +24,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -529,13 +530,29 @@ static void test_auth_htpasswd_and_verify(void) {
       ("alice:$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\n"
        "alice:$2y$04$h5/2ei.UCcZn4ns7C5auAOgxSNxIiOX3MnSqRLlh/WI5l9hu1nxDO\n"),
   };
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(devnull >= 0);
+
   for (size_t i = 0; i < sizeof(bad_contents) / sizeof(bad_contents[0]); i++) {
     f = fopen(htpath, "w");
     assert(f != NULL);
     fputs(bad_contents[i], f);
     fclose(f);
-    assert(auth_load(htpath) == NULL);
+
+    /* Silence expected stderr diagnostics for malformed test fixtures */
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    assert(saved_stderr >= 0);
+    assert(dup2(devnull, STDERR_FILENO) >= 0);
+    auth_store_t *bad = auth_load(htpath);
+    fflush(stderr);
+    assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    close(saved_stderr);
+
+    assert(bad == NULL);
   }
+
+  close(devnull);
 
   unlink(htpath);
   rmdir(tmpdir);

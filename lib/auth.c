@@ -359,7 +359,7 @@ auth_store_t *auth_load(const char *path) {
   snprintf(store->dummy_hash,
            sizeof(store->dummy_hash),
            "$2y$%02u$......................u000000000000000000000000000000",
-           store->max_cost);
+           store->max_cost % 100U);
 
   return store;
 }

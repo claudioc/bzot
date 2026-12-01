@@ -541,7 +541,14 @@ int bcrypt_hash_with_setting(const char *password,
   /* Bcrypt encodes the first 23 bytes (31 Base64 chars), dropping the 24th byte */
   encode_bcrypt_b64(hash_b64, ciphertext, 23);
 
-  snprintf(out, BCRYPT_HASH_BUF_SIZE, "$%c%c$%02d$%s%s", version[0], version[1], cost, salt_b64, hash_b64);
+  snprintf(out,
+           BCRYPT_HASH_BUF_SIZE,
+           "$%c%c$%02u$%.22s%.31s",
+           version[0],
+           version[1],
+           (unsigned int)cost % 100U,
+           salt_b64,
+           hash_b64);
 
   secure_zero(&state, sizeof(state));
   secure_zero(key, sizeof(key));
@@ -598,7 +605,7 @@ int bcrypt_hash(const char *password, unsigned int cost, char out[BCRYPT_HASH_BU
   secure_zero(salt, sizeof(salt));
 
   char setting[BCRYPT_SETTING_LEN + 1];
-  snprintf(setting, sizeof(setting), "$2y$%02u$%s", cost, salt_b64);
+  snprintf(setting, sizeof(setting), "$2y$%02u$%.22s", cost % 100U, salt_b64);
   secure_zero(salt_b64, sizeof(salt_b64));
 
   int rc = bcrypt_hash_with_setting(password, setting, out);
