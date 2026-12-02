@@ -26,8 +26,11 @@
 
 #define SEARCH_MAX_DOCS 4096
 #define SEARCH_MAX_FILE_BYTES (2 * 1024 * 1024)
+#define SEARCH_MAX_TOTAL_TEXT_BYTES (64 * 1024 * 1024)
 #define SEARCH_MAX_QUERY_BYTES 200
 #define SEARCH_MAX_QUERY_TERMS 8
+#define SEARCH_MIN_PREFIX_LEN 3
+#define SEARCH_MAX_PREFIX_EXPANSIONS 128
 #define SEARCH_DEFAULT_LIMIT 10
 #define SEARCH_MAX_LIMIT 50
 #define SEARCH_SNIPPET_MAX_CHARS 160
@@ -54,6 +57,21 @@ typedef struct {
   char *body;
   bool noindex;
 } search_html_doc_t;
+
+typedef struct {
+  size_t doc_count;
+  size_t term_count;
+  size_t posting_count;
+  size_t text_bytes;
+  size_t estimated_bytes;
+  size_t skipped_noindex;
+  size_t skipped_large;
+  size_t skipped_depth;
+  size_t skipped_ram;
+  bool docs_capped;
+  bool discovery_capped;
+  double build_ms;
+} search_stats_t;
 
 /*
  * Normalizes a UTF-8 token slice into dst using ASCII lowercasing and Latin
@@ -87,6 +105,9 @@ size_t search_doc_count(const search_index_t *idx);
 
 /* Returns the number of distinct normalized terms in idx (0 if idx is NULL). */
 size_t search_term_count(const search_index_t *idx);
+
+/* Populates *out with indexing statistics for idx (zeroed if idx is NULL). */
+void search_get_stats(const search_index_t *idx, search_stats_t *out);
 
 /*
  * Executes a multi-word AND + prefix-matching BM25 query against idx, placing

@@ -227,7 +227,7 @@ static void print_usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
-          "[-P user] [-u user] [-S] [-v] [-h]\n"
+          "[-P user] [-u user] [-S] [-I [-q query]] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -242,6 +242,8 @@ static void print_usage(const char *prog) {
           "  -u user       Drop privileges to this user after binding socket\n"
           "                (required when started as root)\n"
           "  -S            Enable in-memory full-text search endpoint (/search)\n"
+          "  -I            Dry-run search index build for -d docroot, print stats, and exit\n"
+          "  -q query      Run a test search query during -I inspect mode (requires -I)\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -413,6 +415,107 @@ static size_t clamp_utf8_len(const char *s, size_t max_bytes) {
     }
   }
   return max_bytes;
+}
+
+/* Logs a warning if -S /search shadows a real file or directory at <docroot_real>/search. */
+static void warn_if_search_shadowed(const char *docroot_real) {
+  char shadow_path[PATH_MAX + 16];
+  int sn = snprintf(shadow_path, sizeof(shadow_path), "%s/search", docroot_real);
+  struct stat shadow_st;
+  if (sn > 0 && (size_t)sn < sizeof(shadow_path) && lstat(shadow_path, &shadow_st) == 0) {
+    fprintf(stderr, "Warning: -S /search endpoint shadows existing '%s'\n", shadow_path);
+  }
+}
+
+/*
+ * Runs `bzot -I [-q query]` dry-run search inspection mode: builds the index for
+ * docroot without opening any network socket, prints index/memory/skip stats,
+ * and optionally runs a one-shot query.
+ */
+static int run_search_inspect_mode(const char *docroot, const char *test_query) {
+  char docroot_real[PATH_MAX];
+  if (realpath(docroot, docroot_real) == NULL) {
+    fprintf(stderr, "Invalid docroot '%s': %s\n", docroot, strerror(errno));
+    return EXIT_FAILURE;
+  }
+  struct stat root_st;
+  if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
+    fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
+    return EXIT_FAILURE;
+  }
+
+  search_index_t *idx = search_build_index(docroot_real);
+  if (idx == NULL) {
+    fprintf(stderr, "Failed to build search index for '%s'\n", docroot_real);
+    return EXIT_FAILURE;
+  }
+
+  warn_if_search_shadowed(docroot_real);
+
+  search_stats_t st;
+  search_get_stats(idx, &st);
+
+  printf("Search index inspection for %s:\n"
+         "  Documents indexed : %zu\n"
+         "  Distinct terms    : %zu\n"
+         "  Total postings    : %zu\n"
+         "  Extracted text    : %.1f KiB (%zu bytes)\n"
+         "  Estimated index   : %.1f KiB (%zu bytes)\n"
+         "  Build time        : %.2f ms\n"
+         "  Skipped           : %zu noindex, %zu >2MiB, %zu depth, %zu ram-cap\n",
+         docroot_real,
+         st.doc_count,
+         st.term_count,
+         st.posting_count,
+         (double)st.text_bytes / 1024.0,
+         st.text_bytes,
+         (double)st.estimated_bytes / 1024.0,
+         st.estimated_bytes,
+         st.build_ms,
+         st.skipped_noindex,
+         st.skipped_large,
+         st.skipped_depth,
+         st.skipped_ram);
+
+  if (st.docs_capped || st.discovery_capped) {
+    printf("  Caps reached      :%s%s\n",
+           st.docs_capped ? " max-docs" : "",
+           st.discovery_capped ? " max-discovered-files" : "");
+  }
+
+  if (test_query != NULL) {
+    size_t qlen = clamp_utf8_len(test_query, SEARCH_MAX_QUERY_BYTES);
+    char qbuf[SEARCH_MAX_QUERY_BYTES + 1];
+    memcpy(qbuf, test_query, qlen);
+    qbuf[qlen] = '\0';
+
+    search_results_t results;
+    if (search_query(idx, qbuf, SEARCH_DEFAULT_LIMIT, &results) != 0) {
+      search_free(idx);
+      fprintf(stderr, "Search query failed\n");
+      return EXIT_FAILURE;
+    }
+
+    if (results.total == 0) {
+      printf("Query: \"%s\" (0 matches)\n", qbuf);
+    } else {
+      printf("Query: \"%s\" (%zu total matches, showing %zu):\n",
+             qbuf,
+             results.total,
+             results.count);
+      for (size_t i = 0; i < results.count; i++) {
+        const search_hit_t *hit = &results.hits[i];
+        printf("  %zu. [%.4f] %s - %s\n", i + 1, hit->score, hit->url, hit->title);
+        if (hit->snippet[0] != '\0') {
+          printf("     %s\n", hit->snippet);
+        }
+      }
+    }
+    search_results_free(&results);
+  }
+
+  search_free(idx);
+  return EXIT_SUCCESS;
 }
 
 /*
@@ -592,9 +695,11 @@ int main(int argc, char **argv) {
   bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
   const char *passwd_user = NULL;
   bool realm_set = false;
+  bool inspect_search = false;
+  const char *inspect_query = NULL;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Svh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:SIq:vh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -658,6 +763,12 @@ int main(int argc, char **argv) {
       case 'S':
         cfg.enable_search = true;
         break;
+      case 'I':
+        inspect_search = true;
+        break;
+      case 'q':
+        inspect_query = optarg;
+        break;
       case 'v':
         printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
         return EXIT_SUCCESS;
@@ -670,8 +781,20 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (inspect_query != NULL && !inspect_search) {
+    fprintf(stderr, "-q <query> requires -I\n");
+    return EXIT_FAILURE;
+  }
+  if (inspect_search && passwd_user != NULL) {
+    fprintf(stderr, "-I and -P cannot be used together\n");
+    return EXIT_FAILURE;
+  }
+
   if (passwd_user != NULL) {
     return run_passwd_mode(passwd_user, cfg.auth_file);
+  }
+  if (inspect_search) {
+    return run_search_inspect_mode(cfg.docroot, inspect_query);
   }
 
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
@@ -802,6 +925,7 @@ int main(int argc, char **argv) {
       tls_shutdown(tls_ctx);
       return EXIT_FAILURE;
     }
+    warn_if_search_shadowed(docroot_real);
   }
 
   printf("bzot %s serving %s on %s://%s:%d%s%s...\n",

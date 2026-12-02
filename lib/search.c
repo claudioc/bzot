@@ -18,6 +18,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
+#if !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
+
 #include "search.h"
 
 #include <dirent.h>
@@ -31,6 +35,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -40,6 +45,7 @@
 #define SEARCH_MAX_TERM_LEN 64
 #define SEARCH_MIN_TERM_LEN 2
 #define SEARCH_MAX_DEPTH 32
+#define SEARCH_MAX_DISCOVERED_FILES 65536
 
 /* Field bits and score weights for additive field-boosted BM25. */
 #define FIELD_BODY 0x00U
@@ -88,6 +94,7 @@ struct search_index {
   search_term_t *terms;
   size_t term_count;
   size_t term_cap;
+  search_stats_t stats;
 };
 
 /* Temporary open-addressing hash table mapping term strings to idx->terms indices. */
@@ -369,7 +376,8 @@ static bool is_block_tag(const char *tag) {
 /* Checks whether a tag wraps non-content markup whose body must be skipped. */
 static bool is_skip_tag(const char *tag) {
   return strcasecmp(tag, "script") == 0 || strcasecmp(tag, "style") == 0 ||
-         strcasecmp(tag, "noscript") == 0 || strcasecmp(tag, "svg") == 0;
+         strcasecmp(tag, "noscript") == 0 || strcasecmp(tag, "svg") == 0 ||
+         strcasecmp(tag, "template") == 0 || strcasecmp(tag, "textarea") == 0;
 }
 
 /*
@@ -618,6 +626,8 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
   bool in_title = false;
   bool in_h1 = false;
   bool in_h2 = false;
+  int nav_depth = 0;
+  int footer_depth = 0;
   char skip_tag[16] = {0};
 
   size_t pos = 0;
@@ -721,6 +731,13 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
               in_h1 = true;
             } else if (strcasecmp(tag_name, "h2") == 0) {
               in_h2 = true;
+            } else if (strcasecmp(tag_name, "nav") == 0) {
+              nav_depth++;
+            } else if (strcasecmp(tag_name, "footer") == 0) {
+              footer_depth++;
+            } else if (strcasecmp(tag_name, "main") == 0 || strcasecmp(tag_name, "article") == 0) {
+              nav_depth = 0;
+              footer_depth = 0;
             }
           }
         } else {
@@ -732,12 +749,18 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
             in_title = false;
             in_h1 = false;
             in_h2 = false;
+            nav_depth = 0;
+            footer_depth = 0;
           } else if (strcasecmp(tag_name, "title") == 0) {
             in_title = false;
           } else if (strcasecmp(tag_name, "h1") == 0) {
             in_h1 = false;
           } else if (strcasecmp(tag_name, "h2") == 0) {
             in_h2 = false;
+          } else if (strcasecmp(tag_name, "nav") == 0 && nav_depth > 0) {
+            nav_depth--;
+          } else if (strcasecmp(tag_name, "footer") == 0 && footer_depth > 0) {
+            footer_depth--;
           }
         }
 
@@ -765,7 +788,7 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
     bool ok = true;
     if (in_title) {
       ok = strbuf_append_text(&title_sb, decoded, dlen);
-    } else if (!in_head) {
+    } else if (!in_head && nav_depth == 0 && footer_depth == 0) {
       ok = strbuf_append_text(&body_sb, decoded, dlen);
       if (ok && in_h1) {
         ok = strbuf_append_text(&h1_sb, decoded, dlen);
@@ -822,14 +845,24 @@ static void file_list_free(file_list_t *list) {
   memset(list, 0, sizeof(*list));
 }
 
-static bool file_list_add(file_list_t *list, const char *rel_path, const char *full_path) {
-  if (list->count >= SEARCH_MAX_DOCS) {
+typedef struct {
+  size_t skipped_large;
+  size_t skipped_depth;
+  bool discovery_capped;
+} scan_stats_t;
+
+static bool file_list_add(file_list_t *list,
+                          const char *rel_path,
+                          const char *full_path,
+                          scan_stats_t *stats) {
+  if (list->count >= SEARCH_MAX_DISCOVERED_FILES) {
+    stats->discovery_capped = true;
     return true;
   }
   if (list->count == list->cap) {
     size_t new_cap = (list->cap == 0) ? 64 : list->cap * 2;
-    if (new_cap > SEARCH_MAX_DOCS) {
-      new_cap = SEARCH_MAX_DOCS;
+    if (new_cap > SEARCH_MAX_DISCOVERED_FILES) {
+      new_cap = SEARCH_MAX_DISCOVERED_FILES;
     }
     discovered_file_t *grown = realloc(list->items, new_cap * sizeof(*grown));
     if (grown == NULL) {
@@ -855,8 +888,14 @@ static bool file_list_add(file_list_t *list, const char *rel_path, const char *f
 static bool scan_dir(const char *docroot_real,
                      const char *rel_prefix,
                      int depth,
-                     file_list_t *list) {
-  if (depth > SEARCH_MAX_DEPTH || list->count >= SEARCH_MAX_DOCS) {
+                     file_list_t *list,
+                     scan_stats_t *stats) {
+  if (depth > SEARCH_MAX_DEPTH) {
+    stats->skipped_depth++;
+    return true;
+  }
+  if (list->count >= SEARCH_MAX_DISCOVERED_FILES) {
+    stats->discovery_capped = true;
     return true;
   }
 
@@ -878,7 +917,8 @@ static bool scan_dir(const char *docroot_real,
 
   struct dirent *ent;
   while ((ent = readdir(dp)) != NULL) {
-    if (list->count >= SEARCH_MAX_DOCS) {
+    if (list->count >= SEARCH_MAX_DISCOVERED_FILES) {
+      stats->discovery_capped = true;
       break;
     }
     const char *name = ent->d_name;
@@ -906,7 +946,7 @@ static bool scan_dir(const char *docroot_real,
     }
 
     if (S_ISDIR(st.st_mode)) {
-      if (!scan_dir(docroot_real, child_rel, depth + 1, list)) {
+      if (!scan_dir(docroot_real, child_rel, depth + 1, list, stats)) {
         closedir(dp);
         return false;
       }
@@ -917,10 +957,14 @@ static bool scan_dir(const char *docroot_real,
       if (!ends_with_html_icase(name)) {
         continue;
       }
-      if (st.st_size <= 0 || (size_t)st.st_size > SEARCH_MAX_FILE_BYTES) {
+      if (st.st_size <= 0) {
         continue;
       }
-      if (!file_list_add(list, child_rel, child_full)) {
+      if ((size_t)st.st_size > SEARCH_MAX_FILE_BYTES) {
+        stats->skipped_large++;
+        continue;
+      }
+      if (!file_list_add(list, child_rel, child_full, stats)) {
         closedir(dp);
         return false;
       }
@@ -937,37 +981,60 @@ static int cmp_discovered_file(const void *a, const void *b) {
   return strcmp(fa->rel_path, fb->rel_path);
 }
 
-/* Maps a relative file path (e.g. "posts/foo/index.html") to its HTTP URL path ("/posts/foo/"). */
-static char *rel_path_to_url(const char *rel_path) {
-  size_t len = strlen(rel_path);
-  char *url = malloc(len + 2);
-  if (url == NULL) {
-    return NULL;
+/* URL path bytes allowed unencoded in search result links (matches lib/http.c). */
+static bool is_url_path_safe(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+    return true;
   }
+  return strchr("-._~!$&'()*+,;=:@/", c) != NULL && c != '\0';
+}
 
-  if (strcasecmp(rel_path, "index.html") == 0) {
-    strcpy(url, "/");
-    return url;
+/*
+ * Maps a relative file path (e.g. "posts/foo/index.html") to a percent-encoded
+ * HTTP URL path ("/posts/foo/"), matching static index.html resolution case-sensitively.
+ */
+static char *rel_path_to_url(const char *rel_path) {
+  static const char hex[] = "0123456789ABCDEF";
+  size_t len = strlen(rel_path);
+  size_t raw_len = len;
+
+  if (strcmp(rel_path, "index.html") == 0) {
+    return strdup("/");
   }
 
   const char *suffix = "/index.html";
   size_t slen = strlen(suffix);
-  if (len > slen && strcasecmp(rel_path + len - slen, suffix) == 0) {
-    size_t prefix_len = len - slen + 1; /* keep the '/' before index.html */
-    url[0] = '/';
-    memcpy(url + 1, rel_path, prefix_len);
-    url[prefix_len + 1] = '\0';
-    return url;
+  if (len > slen && strcmp(rel_path + len - slen, suffix) == 0) {
+    raw_len = len - slen + 1; /* keep the '/' before index.html */
   }
 
-  url[0] = '/';
-  memcpy(url + 1, rel_path, len + 1);
+  if (raw_len > (SIZE_MAX - 2) / 3) {
+    return NULL;
+  }
+  char *url = malloc(raw_len * 3 + 2);
+  if (url == NULL) {
+    return NULL;
+  }
+
+  size_t out = 0;
+  url[out++] = '/';
+  for (size_t i = 0; i < raw_len; i++) {
+    unsigned char c = (unsigned char)rel_path[i];
+    if (is_url_path_safe(c)) {
+      url[out++] = (char)c;
+    } else {
+      url[out++] = '%';
+      url[out++] = hex[c >> 4];
+      url[out++] = hex[c & 0x0F];
+    }
+  }
+  url[out] = '\0';
   return url;
 }
 
-/* Reads an entire bounded regular file into a newly allocated buffer (with O_NOFOLLOW). */
+/* Reads an entire bounded regular file into a newly allocated buffer (FIFO-safe). */
 static char *read_bounded_file(const char *path, size_t *out_len) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) {
     return NULL;
   }
@@ -1202,8 +1269,12 @@ search_index_t *search_build_index(const char *docroot_real) {
     return NULL;
   }
 
+  struct timespec t_start, t_end;
+  clock_gettime(CLOCK_MONOTONIC, &t_start);
+
   file_list_t files = {0};
-  if (!scan_dir(docroot_real, "", 0, &files)) {
+  scan_stats_t stats = {0};
+  if (!scan_dir(docroot_real, "", 0, &files, &stats)) {
     file_list_free(&files);
     return NULL;
   }
@@ -1225,6 +1296,10 @@ search_index_t *search_build_index(const char *docroot_real) {
   }
 
   double total_tokens = 0.0;
+  size_t total_text_bytes = 0;
+  size_t skipped_noindex = 0;
+  size_t ram_skipped = 0;
+  bool docs_capped = false;
 
   for (size_t i = 0; i < files.count; i++) {
     size_t raw_len = 0;
@@ -1244,9 +1319,25 @@ search_index_t *search_build_index(const char *docroot_real) {
     free(raw);
 
     if (parsed.noindex) {
+      skipped_noindex++;
       search_html_doc_free(&parsed);
       continue;
     }
+
+    if (idx->doc_count >= SEARCH_MAX_DOCS) {
+      docs_capped = true;
+      search_html_doc_free(&parsed);
+      break;
+    }
+
+    size_t doc_text_bytes = strlen(parsed.body) + strlen(parsed.title);
+    if (total_text_bytes > SEARCH_MAX_TOTAL_TEXT_BYTES ||
+        doc_text_bytes > SEARCH_MAX_TOTAL_TEXT_BYTES - total_text_bytes) {
+      ram_skipped++;
+      search_html_doc_free(&parsed);
+      continue;
+    }
+    total_text_bytes += doc_text_bytes;
 
     if (idx->doc_count == idx->doc_cap) {
       size_t new_cap = (idx->doc_cap == 0) ? 32 : idx->doc_cap * 2;
@@ -1290,7 +1381,7 @@ search_index_t *search_build_index(const char *docroot_real) {
     doc->body_len = strlen(doc_body);
 
     double doc_tokens = 0.0;
-    bool ok = index_field(idx, &th, doc_id, parsed.title, FIELD_TITLE, &doc_tokens) &&
+    bool ok = index_field(idx, &th, doc_id, parsed.title, FIELD_TITLE, NULL) &&
               index_field(idx, &th, doc_id, parsed.h1, FIELD_H1, NULL) &&
               index_field(idx, &th, doc_id, parsed.h2, FIELD_H2, NULL) &&
               index_field(idx, &th, doc_id, doc->body, FIELD_BODY, &doc_tokens);
@@ -1314,6 +1405,35 @@ search_index_t *search_build_index(const char *docroot_real) {
   free(th.slots);
   file_list_free(&files);
 
+  if (stats.discovery_capped) {
+    fprintf(stderr,
+            "Warning: search discovery reached %d files limit; some HTML files were not scanned\n",
+            SEARCH_MAX_DISCOVERED_FILES);
+  }
+  if (docs_capped) {
+    fprintf(stderr,
+            "Warning: search index reached %d document limit; remaining pages were skipped\n",
+            SEARCH_MAX_DOCS);
+  }
+  if (stats.skipped_large > 0) {
+    fprintf(stderr,
+            "Warning: search skipped %zu HTML file(s) exceeding %d bytes\n",
+            stats.skipped_large,
+            SEARCH_MAX_FILE_BYTES);
+  }
+  if (stats.skipped_depth > 0) {
+    fprintf(stderr,
+            "Warning: search skipped %zu directory subtree(s) deeper than %d levels\n",
+            stats.skipped_depth,
+            SEARCH_MAX_DEPTH);
+  }
+  if (ram_skipped > 0) {
+    fprintf(stderr,
+            "Warning: search skipped %zu page(s) exceeding %d MiB extracted text budget\n",
+            ram_skipped,
+            SEARCH_MAX_TOTAL_TEXT_BYTES / (1024 * 1024));
+  }
+
   if (idx->doc_count > 0) {
     idx->avg_doc_len = total_tokens / (double)idx->doc_count;
   } else {
@@ -1323,6 +1443,41 @@ search_index_t *search_build_index(const char *docroot_real) {
   if (idx->term_count > 1) {
     qsort(idx->terms, idx->term_count, sizeof(idx->terms[0]), cmp_term_alpha);
   }
+
+  clock_gettime(CLOCK_MONOTONIC, &t_end);
+  double build_ms = (double)(t_end.tv_sec - t_start.tv_sec) * 1000.0 +
+                    (double)(t_end.tv_nsec - t_start.tv_nsec) / 1000000.0;
+  if (build_ms < 0.0) {
+    build_ms = 0.0;
+  }
+
+  size_t text_bytes = 0;
+  for (size_t i = 0; i < idx->doc_count; i++) {
+    text_bytes += strlen(idx->docs[i].url) + strlen(idx->docs[i].title) + idx->docs[i].body_len;
+  }
+  size_t posting_count = 0;
+  size_t term_bytes = 0;
+  size_t posting_alloc_bytes = 0;
+  for (size_t i = 0; i < idx->term_count; i++) {
+    posting_count += idx->terms[i].posting_count;
+    term_bytes += idx->terms[i].term_len + 1;
+    posting_alloc_bytes += idx->terms[i].posting_cap * sizeof(search_posting_t);
+  }
+
+  idx->stats.doc_count = idx->doc_count;
+  idx->stats.term_count = idx->term_count;
+  idx->stats.posting_count = posting_count;
+  idx->stats.text_bytes = text_bytes;
+  idx->stats.estimated_bytes = sizeof(*idx) + idx->doc_cap * sizeof(search_doc_t) + text_bytes +
+                               idx->doc_count * 3 + idx->term_cap * sizeof(search_term_t) +
+                               term_bytes + posting_alloc_bytes;
+  idx->stats.skipped_noindex = skipped_noindex;
+  idx->stats.skipped_large = stats.skipped_large;
+  idx->stats.skipped_depth = stats.skipped_depth;
+  idx->stats.skipped_ram = ram_skipped;
+  idx->stats.docs_capped = docs_capped;
+  idx->stats.discovery_capped = stats.discovery_capped;
+  idx->stats.build_ms = build_ms;
 
   return idx;
 }
@@ -1352,6 +1507,17 @@ size_t search_doc_count(const search_index_t *idx) {
 
 size_t search_term_count(const search_index_t *idx) {
   return (idx != NULL) ? idx->term_count : 0;
+}
+
+void search_get_stats(const search_index_t *idx, search_stats_t *out) {
+  if (out == NULL) {
+    return;
+  }
+  if (idx == NULL) {
+    memset(out, 0, sizeof(*out));
+    return;
+  }
+  *out = idx->stats;
 }
 
 /* Extracts up to SEARCH_MAX_QUERY_TERMS unique normalized tokens from query. */
@@ -1481,7 +1647,10 @@ static void build_snippet(const search_doc_t *doc,
     } else if (tlen > 0) {
       if (tlen >= SEARCH_MIN_TERM_LEN) {
         for (size_t q = 0; q < qcount; q++) {
-          if (tlen >= qlens[q] && memcmp(tok, qterms[q], qlens[q]) == 0) {
+          bool prefix_ok = (qlens[q] >= SEARCH_MIN_PREFIX_LEN)
+                               ? (tlen >= qlens[q])
+                               : (tlen == qlens[q]);
+          if (prefix_ok && memcmp(tok, qterms[q], qlens[q]) == 0) {
             match_offset = word_start;
             found = true;
             break;
@@ -1566,11 +1735,14 @@ int search_query(const search_index_t *idx,
   }
 
   double *total_scores = calloc(idx->doc_count, sizeof(double));
+  double *best_for_qt = calloc(idx->doc_count, sizeof(double));
   uint8_t *match_counts = calloc(idx->doc_count, sizeof(uint8_t));
   uint8_t *seen_in_qt = calloc(idx->doc_count, sizeof(uint8_t));
   score_cand_t *cands = malloc(idx->doc_count * sizeof(score_cand_t));
-  if (total_scores == NULL || match_counts == NULL || seen_in_qt == NULL || cands == NULL) {
+  if (total_scores == NULL || best_for_qt == NULL || match_counts == NULL ||
+      seen_in_qt == NULL || cands == NULL) {
     free(total_scores);
+    free(best_for_qt);
     free(match_counts);
     free(seen_in_qt);
     free(cands);
@@ -1584,11 +1756,21 @@ int search_query(const search_index_t *idx,
   for (size_t q = 0; q < qcount; q++) {
     size_t ti = lower_bound_term(idx, qterms[q]);
     uint8_t qt_tag = (uint8_t)(q + 1);
+    bool allow_prefix = (qlens[q] >= SEARCH_MIN_PREFIX_LEN);
+    size_t expansions = 0;
 
     while (ti < idx->term_count &&
            idx->terms[ti].term_len >= qlens[q] &&
            memcmp(idx->terms[ti].term, qterms[q], qlens[q]) == 0) {
       const search_term_t *t = &idx->terms[ti];
+      if (!allow_prefix && t->term_len != qlens[q]) {
+        break;
+      }
+      if (allow_prefix && expansions >= SEARCH_MAX_PREFIX_EXPANSIONS) {
+        break;
+      }
+      expansions++;
+
       double df = (double)t->posting_count;
       double idf = log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
       double prefix_mult = (t->term_len == qlens[q]) ? 1.25 : 1.0;
@@ -1613,13 +1795,25 @@ int search_query(const search_index_t *idx,
           contrib += BOOST_H2;
         }
 
-        total_scores[doc_id] += idf * prefix_mult * contrib;
+        double term_score = idf * prefix_mult * contrib;
         if (seen_in_qt[doc_id] != qt_tag) {
           seen_in_qt[doc_id] = qt_tag;
           match_counts[doc_id]++;
+          best_for_qt[doc_id] = term_score;
+        } else if (term_score > best_for_qt[doc_id]) {
+          best_for_qt[doc_id] = term_score;
         }
       }
+      if (!allow_prefix) {
+        break;
+      }
       ti++;
+    }
+
+    for (size_t d = 0; d < idx->doc_count; d++) {
+      if (seen_in_qt[d] == qt_tag) {
+        total_scores[d] += best_for_qt[d];
+      }
     }
   }
 
@@ -1633,6 +1827,7 @@ int search_query(const search_index_t *idx,
   }
 
   free(total_scores);
+  free(best_for_qt);
   free(match_counts);
   free(seen_in_qt);
 

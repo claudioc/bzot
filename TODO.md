@@ -72,12 +72,13 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 ### Phase 6.2: HTTP JSON Endpoint (`/search`)
 - [x] Opt-in `-S` CLI flag (`404` when disabled) and startup indexing before `fork()` (CoW shared across workers)
 - [x] `GET`/`HEAD /search?q=...&limit=...` JSON response with strict escaping, Basic Auth `-A` protection, `Cache-Control` (`private, no-store` with auth / `public, max-age=60` without), and query limits (200 bytes / 8 terms, `limit` default 10 / max 50)
+- [x] CLI dry-run inspection (`-I`) with index stats (docs, terms, postings, RAM, skipped counts, build time) and one-shot test query (`-q <query>`)
 - [x] Python integration tests (`TLS=1` and `TLS=0`)
 
 ### Phase 6.3: `SIGHUP` Hot-Reload, Docs & Release (`0.6.0`)
 - [ ] Async-signal-safe `SIGHUP` hot index reload in parent `poll()` loop (keeping previous index if rebuild fails) and `systemd` `ExecReload`
 - [ ] `SIGHUP` hot-reload integration test
-- [ ] Update `README.md` (including CLI `-S`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, and malformed-HTML recovery rules), `ChangeLog`, and bump version to `0.6.0`
+- [ ] Update `README.md` (including CLI `-S`, `-I`, `-q`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, unlinked-page privacy/`noindex`, `/search` shadowing, `<nav>`/`<footer>` exclusion, Latin-1 accent scope, 2-char minimum / 3-char prefix rule, RAM/expansion caps, and malformed-HTML recovery including unbalanced quotes), `ChangeLog`, and bump version to `0.6.0`
 
 ## Future Ideas (maybe)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)

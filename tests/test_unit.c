@@ -658,9 +658,13 @@ static void test_search_extract_html(void) {
       "<!-- secret comment -->"
       "<svg><text>svgtext</text></svg>"
       "<noscript>enable js</noscript>"
+      "<template>templateText</template>"
+      "<textarea>textareaText</textarea>"
+      "<nav><a href=\"/\">NavMenuItem</a></nav>"
       "<h1>Main&nbsp;Heading</h1>"
       "<h2>Sub&#232;</h2>"
       "<p>First</p><p>Second &#xE9;!</p>"
+      "<footer>FooterCopyright</footer>"
       "</body></html>";
 
   search_html_doc_t doc;
@@ -674,6 +678,10 @@ static void test_search_extract_html(void) {
   assert(strstr(doc.body, "svgtext") == NULL);
   assert(strstr(doc.body, "enable js") == NULL);
   assert(strstr(doc.body, "secret comment") == NULL);
+  assert(strstr(doc.body, "templateText") == NULL);
+  assert(strstr(doc.body, "textareaText") == NULL);
+  assert(strstr(doc.body, "NavMenuItem") == NULL);
+  assert(strstr(doc.body, "FooterCopyright") == NULL);
   search_html_doc_free(&doc);
 
   const char *plain = "<html><head><title>Home</title></head><body><p>a</p><p>b</p></body></html>";
@@ -743,6 +751,12 @@ static void test_search_extract_broken_html(void) {
   const char *unclosed_tag = "<p>Before</p><div class=\"oops";
   assert(search_extract_html(unclosed_tag, strlen(unclosed_tag), &doc) == 0);
   assert(strcmp(doc.body, "Before") == 0);
+  search_html_doc_free(&doc);
+
+  /* 7. Unclosed <nav> recovers when <main> opens */
+  const char *unclosed_nav = "<nav><a href=\"/\">BrokenNav<main><p>MainContent</p></main>";
+  assert(search_extract_html(unclosed_nav, strlen(unclosed_nav), &doc) == 0);
+  assert(strcmp(doc.body, "MainContent") == 0);
   search_html_doc_free(&doc);
 }
 
@@ -826,6 +840,23 @@ static void test_search_index_and_query(void) {
   assert(search_doc_count(idx) == 5);
   assert(search_term_count(idx) > 0);
 
+  search_stats_t st;
+  search_get_stats(idx, &st);
+  assert(st.doc_count == 5);
+  assert(st.term_count == search_term_count(idx));
+  assert(st.posting_count > 0);
+  assert(st.text_bytes > 0);
+  assert(st.estimated_bytes >= st.text_bytes);
+  assert(st.skipped_noindex == 1);
+  assert(st.skipped_large == 0);
+  assert(st.skipped_depth == 0);
+  assert(st.skipped_ram == 0);
+  assert(st.build_ms >= 0.0);
+
+  search_stats_t zero_st;
+  search_get_stats(NULL, &zero_st);
+  assert(zero_st.doc_count == 0 && zero_st.posting_count == 0);
+
   /* Ranking: <title> match > <h1> match > <h2> match > <body>-only match */
   search_results_t res;
   assert(search_query(idx, "server", 10, &res) == 0);
@@ -890,6 +921,176 @@ static void test_search_index_and_query(void) {
       "posts/notes/index.html",
       "posts/hidden/index.html",
       ".secret/index.html",
+  };
+  for (size_t i = 0; i < sizeof(files_to_rm) / sizeof(files_to_rm[0]); i++) {
+    char fpath[PATH_MAX + 64];
+    assert((size_t)snprintf(fpath, sizeof(fpath), "%s/%s", root_real, files_to_rm[i]) <
+           sizeof(fpath));
+    unlink(fpath);
+  }
+  for (size_t i = sizeof(dirs) / sizeof(dirs[0]); i > 0; i--) {
+    char dpath[PATH_MAX + 32];
+    assert((size_t)snprintf(dpath, sizeof(dpath), "%s/%s", root_real, dirs[i - 1]) < sizeof(dpath));
+    rmdir(dpath);
+  }
+  rmdir(root_real);
+}
+
+/* Verifies that a string contains only well-formed UTF-8 sequences. */
+static bool is_valid_utf8_str(const char *s) {
+  const unsigned char *p = (const unsigned char *)s;
+  while (*p != '\0') {
+    unsigned char b0 = *p;
+    if (b0 < 0x80) {
+      p++;
+    } else if ((b0 & 0xE0) == 0xC0 && b0 >= 0xC2 && (p[1] & 0xC0) == 0x80) {
+      p += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+      p += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && b0 <= 0xF4 && (p[1] & 0xC0) == 0x80 &&
+               (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+      p += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Testing hardening fixes: max prefix score, 2-char exact, URL encoding, snippet UTF-8, query limits, >2 MiB skip. */
+static void test_search_hardening(void) {
+  char tmp_template[] = "/tmp/bzot_hard_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+
+  char root_real[PATH_MAX];
+  assert(realpath(tmpdir, root_real) != NULL);
+
+  const char *dirs[] = {"my dir", "posts"};
+  for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+    char dpath[PATH_MAX + 32];
+    assert((size_t)snprintf(dpath, sizeof(dpath), "%s/%s", root_real, dirs[i]) < sizeof(dpath));
+    assert(mkdir(dpath, 0755) == 0);
+  }
+
+  write_fixture(root_real,
+                "my dir/index.html",
+                "<html><head><title>Server</title></head>"
+                "<body><p>Minimal go reference and year 2026 notes.</p></body></html>");
+
+  write_fixture(root_real,
+                "posts/c#100%.html",
+                "<html><head><title>BodySpam</title></head>"
+                "<body><p>We serve served server servers service across gopher microservices "
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.</p>"
+                "</body></html>");
+
+  /* Case-sensitive Index.html must keep /posts/Index.html rather than collapsing to /posts/ */
+  write_fixture(root_real,
+                "posts/Index.html",
+                "<html><head><title>OnlyTitleHit</title></head><body><p>"
+                "\xf0\x9f\x9a\x80 alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+                "\xc3\xa8\xf0\x9f\x9a\x80 kilo lima mike november oscar papa quebec romeo sierra "
+                "tango uniform victor whiskey xray yankee zulu targetword \xf0\x9f\x9a\x80 end."
+                "</p></body></html>");
+
+  /* Oversized (>2 MiB) HTML file must be skipped cleanly without aborting build */
+  char big_path[PATH_MAX + 64];
+  assert((size_t)snprintf(big_path, sizeof(big_path), "%s/posts/oversized.html", root_real) <
+         sizeof(big_path));
+  FILE *bf = fopen(big_path, "w");
+  assert(bf != NULL);
+  fputs("<html><head><title>TooBig</title></head><body>", bf);
+  for (size_t i = 0; i < (size_t)(2 * 1024 * 1024) + 64; i++) {
+    fputc('x', bf);
+  }
+  fputs("</body></html>", bf);
+  fclose(bf);
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+  dup2(devnull, STDERR_FILENO);
+  search_index_t *idx = search_build_index(root_real);
+  dup2(saved_err, STDERR_FILENO);
+  close(devnull);
+  close(saved_err);
+
+  assert(idx != NULL);
+  assert(search_doc_count(idx) == 3);
+
+  search_stats_t hst;
+  search_get_stats(idx, &hst);
+  assert(hst.skipped_large == 1);
+
+  /* 1. Prefix-expansion max-score regression: <title>Server</title> outranks body with 5 serv* variants */
+  search_results_t res;
+  assert(search_query(idx, "serv", 10, &res) == 0);
+  assert(res.total == 2);
+  assert(strcmp(res.hits[0].url, "/my%20dir/") == 0);
+  assert(strcmp(res.hits[1].url, "/posts/c%23100%25.html") == 0);
+  search_results_free(&res);
+
+  /* 2. 2-char exact ("go" matches "go", NOT "gopher") vs 3-char prefix ("gop" matches "gopher") */
+  assert(search_query(idx, "go", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/my%20dir/") == 0);
+  search_results_free(&res);
+
+  assert(search_query(idx, "gop", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c%23100%25.html") == 0);
+  search_results_free(&res);
+
+  /* 3. Case-sensitive Index.html + title-only snippet + valid UTF-8 snippet window with 4-byte emoji */
+  assert(search_query(idx, "onlytitlehit", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/Index.html") == 0);
+  assert(strncmp(res.hits[0].snippet, "\xf0\x9f\x9a\x80", 4) == 0);
+  assert(is_valid_utf8_str(res.hits[0].snippet));
+  search_results_free(&res);
+
+  assert(search_query(idx, "targetword", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(is_valid_utf8_str(res.hits[0].snippet));
+  assert(strstr(res.hits[0].snippet, "targetword") != NULL);
+  search_results_free(&res);
+
+  /* 4. Short body produces snippet without "..." */
+  assert(search_query(idx, "2026", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strstr(res.hits[0].snippet, "...") == NULL);
+  search_results_free(&res);
+
+  /* 5. Query limits: >8 terms ignores 9th term; duplicate terms deduplicated; >64-char term truncates */
+  assert(search_query(
+             idx,
+             "alpha bravo charlie delta echo foxtrot golf hotel ninthmissingword",
+             10,
+             &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/Index.html") == 0);
+  search_results_free(&res);
+
+  assert(search_query(idx, "server server", 10, &res) == 0);
+  assert(res.total == 2);
+  search_results_free(&res);
+
+  char long_tok[80];
+  memset(long_tok, 'a', 70);
+  long_tok[70] = '\0';
+  assert(search_query(idx, long_tok, 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c%23100%25.html") == 0);
+  search_results_free(&res);
+
+  search_free(idx);
+
+  const char *files_to_rm[] = {
+      "my dir/index.html",
+      "posts/c#100%.html",
+      "posts/Index.html",
+      "posts/oversized.html",
   };
   for (size_t i = 0; i < sizeof(files_to_rm) / sizeof(files_to_rm[0]); i++) {
     char fpath[PATH_MAX + 64];
@@ -1030,6 +1231,7 @@ int main(void) {
   test_search_extract_html();
   test_search_extract_broken_html();
   test_search_index_and_query();
+  test_search_hardening();
 
   puts("All C unit tests passed.");
   return 0;

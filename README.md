@@ -72,6 +72,9 @@ CLI options:
 - `-R <realm>`: HTTP Basic Auth realm (default: `Restricted`, requires `-A`)
 - `-P <user>`: Generate a bcrypt hash (`$2y$10$...`) for `<user>` and write/update the `-A` file (or print `user:hash` to stdout if `-A` is omitted)
 - `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
+- `-S`: Enable the built-in in-memory full-text search endpoint (`/search`)
+- `-I`: Dry-run search index build for `-d <docroot>`, print index statistics, and exit without binding a socket
+- `-q <query>`: Run a one-shot test search query during `-I` inspection (requires `-I`)
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -130,6 +133,106 @@ To remove build artifacts:
 ```sh
 make clean
 ```
+
+## Full-Text Search Engine
+
+`bzot` includes an optional, zero-dependency, in-memory full-text search engine tailored for static HTML sites and blogs.
+
+### HTTP JSON Endpoint (`-S`)
+
+Search is opt-in and disabled by default (`/search` returns `404 Not Found` unless `-S` is passed):
+
+```sh
+./bzot -p 8081 -d /path/to/site -S
+```
+
+Query the endpoint with `GET` or `HEAD /search?q=<query>&limit=<n>` (`limit` defaults to `10` and is clamped to `1..50`):
+
+```sh
+curl 'http://127.0.0.1:8081/search?q=http+server&limit=5'
+```
+
+Response (`Content-Type: application/json; charset=utf-8`):
+
+```json
+{
+  "query": "http server",
+  "total": 2,
+  "results": [
+    {
+      "url": "/posts/c-server/",
+      "title": "Writing a C HTTP Server",
+      "snippet": "...a minimal zero-dependency HTTP server written in C...",
+      "score": 8.4215
+    }
+  ]
+}
+```
+
+Endpoint behavior:
+- **Authentication & caching**: Automatically protected by `-A` Basic Auth when enabled (unauthenticated requests return `401 Unauthorized` before touching the index). Responses send `Cache-Control: private, no-store` when Basic Auth is enabled, or `Cache-Control: public, max-age=60` otherwise.
+- **Strict JSON escaping**: Escapes quotes, backslashes, and control characters, and replaces invalid UTF-8 byte sequences (e.g. raw `%FF` in `q`) with `U+FFFD` so responses are always valid UTF-8 JSON.
+- **Bad query syntax**: Invalid percent-escapes or null bytes (`%00`) in `q` or `limit` return `400 Bad Request`. Empty or sub-2-character queries return `200 OK` with `"total":0,"results":[]`.
+
+### CLI Dry-Run Inspection (`-I` and `-q`)
+
+Inspect how `bzot` crawls and indexes a document root, check RAM usage, and test queries directly from the terminal without opening a listening socket or requiring TLS/auth/root privileges:
+
+```sh
+# Print indexing stats only
+./bzot -d /path/to/site -I
+
+# Index and run a test query against the result
+./bzot -d /path/to/site -I -q "server"
+```
+
+Example output:
+
+```text
+Search index inspection for /path/to/site:
+  Documents indexed : 42
+  Distinct terms    : 1850
+  Total postings    : 6420
+  Extracted text    : 128.4 KiB (131482 bytes)
+  Estimated index   : 264.9 KiB (271258 bytes)
+  Build time        : 4.35 ms
+  Skipped           : 3 noindex, 0 >2MiB, 0 depth, 0 ram-cap
+Query: "server" (2 total matches, showing 2):
+  1. [7.1240] /posts/c-server/ - Writing a C HTTP Server
+     ...a minimal zero-dependency HTTP server written in C...
+```
+
+### Algorithm and Design Approach
+
+1. **Copy-on-Write In-Memory Inverted Index**:
+   When `-S` is enabled, the parent process crawls the document root once at startup (after dropping privileges with `-u` and before entering the `accept()`/`fork()` loop). Because forked workers only read the index, the OS shares its physical memory pages across all worker processes via Copy-on-Write with zero per-request disk I/O or lock contention.
+2. **Document Discovery, URL Mapping & Privacy**:
+   - Recursively walks the document root for regular `.html` files (up to directory depth `32`, `65536` discovered files sorted lexicographically before capping at `4096` indexed documents for deterministic selection).
+   - Skips symlinks (`lstat` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), dotfiles/dot-directories, root `404.html`, and pages containing `<meta name="robots" content="...noindex...">`.
+   - Maps exact lowercase `index.html` to `/` and `dir/index.html` to `/dir/` (leaving e.g. `dir/Index.html` as `/dir/Index.html`, matching static file serving), and percent-encodes special URL bytes (spaces, `#`, `%`, non-ASCII).
+   - **Privacy caveat**: Any `.html` file inside `<docroot>` that is not in a dot-directory becomes discoverable through `/search` even if nothing links to it. Add `<meta name="robots" content="noindex">` (or keep drafts out of `<docroot>`) to exclude it.
+   - **Route shadowing**: When `-S` is enabled, `/search` always routes to the search endpoint and shadows any static `search` or `search/index.html` inside `<docroot>` (logged as a warning on `stderr` at startup).
+3. **Single-Pass HTML Extraction & Malformed-Markup Recovery**:
+   - Extracts `<title>`, `<h1>`, `<h2>`, and `<body>` text in a single pass while decoding common named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, dashes, typographic quotes, `&hellip;`) and numeric entities (`&#NNN;`, `&#xHHH;`).
+   - Ignores HTML comments, `<!DOCTYPE>` / `<?...?>` declarations, raw/embedded blocks (`<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>`, `<textarea>`), and site-chrome elements (`<nav>`, `<footer>`) so navigation menus and footers do not pollute results or snippets.
+   - **Malformed-HTML recovery**: Real-world HTML frequently omits closing tags or contains unescaped `<`. To avoid letting broken markup swallow the rest of a page:
+     - Unclosed `<title>` automatically closes upon encountering `</head>`, `<body>`, `<head>`, head-level tags (`<meta>`, `<link>`, `<base>`, `<style>`, `<script>`, `<noscript>`), or any block-level tag.
+     - Unclosed `<h1>` or `<h2>` automatically closes on any block-level opening tag (except `<br>`) as well as `</body>` or `</html>`.
+     - Unclosed `<nav>` or `<footer>` resets when `<main>`, `<article>`, `</body>`, or `</html>` is reached.
+     - Bare `<` not followed by an ASCII letter, `!`, `?`, or `/<letter>` (for instance `1 < 2` or a trailing `<` at EOF) is preserved as literal text.
+     - Caveat: unclosed or unbalanced quotes inside an HTML tag (`<p class="unclosed>`) cause the tag scanner to skip forward to the matching quote or EOF, just like standard HTML tokenizers.
+4. **Tokenization & Normalization**:
+   - ASCII letters/digits are lowercased and Latin-1 accented letters (`À-ÿ` variants such as `caffè`) are folded to base ASCII (`caffe`), bounded to `[2..64]` characters per token.
+   - **Scope & limits**: Characters outside ASCII `[a-z0-9]` and Latin-1 accented letters (including `ß`, `æ`, `œ`, punctuation, and non-Latin scripts) act as token separators, and single-character tokens (such as `C` or `0` in `0.6.0`) are ignored.
+5. **Additive Field-Boosted BM25 Ranking, AND & Prefix Matching**:
+   - Terms are stored in a lexicographically sorted array and looked up via binary search (`O(log V)`).
+   - Queries are capped at `200` UTF-8 bytes and up to `8` unique normalized terms, evaluated with **AND** semantics (a document must match every query term).
+   - Terms of `>= 3` characters perform prefix matching over adjacent sorted terms (capped at `128` expansions per query term, giving exact matches a `1.25x` score multiplier). Terms of `2` characters match exact tokens only to avoid high-fanout prefix scans.
+   - Each matching posting combines Okapi BM25 on `<body>` term frequency and document length (`k1 = 1.2`, `b = 0.4`) with length-independent additive structural boosts (`+4.0` for `<title>`, `+2.5` for `<h1>`, `+1.5` for `<h2>`). To prevent repetitive prefix variants in a long body from inflating a match past a title hit, each query term contributes only its **maximum** score across expanded terms per document.
+6. **Snippets**:
+   - Generates a ~160-byte plain-text snippet from extracted `<body>` text centered around the first matching body word (or starting from byte `0` for title-only matches), snapped cleanly to UTF-8 codepoint and word boundaries with `...` ellipses when trimmed.
+7. **Protective Resource Caps**:
+   - Maximum `65536` discovered files, `4096` indexed documents, `2 MiB` per `.html` file, `64 MiB` total extracted text RAM budget, directory recursion depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`. Warnings are printed to `stderr` whenever files or pages are skipped by any cap.
 
 ## Running Tests
 
@@ -208,3 +311,4 @@ Also[segmentation fault]
 - [x] Parse HTTP/1.1 requests and serve static files
 - [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide
 - [x] HTTP Basic Authentication (`htpasswd` bcrypt compatibility and `bzot -P` hash generator)
+- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint and `-I`/`-q` CLI inspector)

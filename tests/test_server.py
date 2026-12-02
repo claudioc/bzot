@@ -1016,8 +1016,10 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             ),
             "posts/c-server/index.html": (
                 "<html><head><title>C HTTP \"Server\" \\ Notes</title></head><body>"
+                "<nav><a href=\"/\">MenuNavWord</a></nav>"
                 "<h1>Intro</h1><h2>Details</h2>"
                 "<p>Writing a tiny server in C while drinking caff\u00e8 and studying cryptography.</p>"
+                "<footer>FooterChromeWord</footer>"
                 "</body></html>"
             ).encode("utf-8"),
             "posts/heading/index.html": (
@@ -1152,11 +1154,17 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         self.assertEqual(pref["total"], 1)
         self.assertEqual(pref["results"][0]["url"], "/posts/c-server/")
 
-        # Accent folding
+        # Accent folding and <nav>/<footer> exclusion
         _, _, acc = self.get_json(b"/search?q=caffe")
         self.assertEqual(acc["total"], 1)
         self.assertEqual(acc["results"][0]["url"], "/posts/c-server/")
         self.assertIn("caff\u00e8", acc["results"][0]["snippet"])
+        self.assertNotIn("MenuNavWord", acc["results"][0]["snippet"])
+        self.assertNotIn("FooterChromeWord", acc["results"][0]["snippet"])
+
+        for chrome in [b"/search?q=MenuNavWord", b"/search?q=FooterChromeWord"]:
+            _, _, res = self.get_json(chrome)
+            self.assertEqual(res["total"], 0)
 
     # Testing whether empty queries, limit clamping, and >200-byte queries behave safely.
     def test_search_empty_limit_and_clamping(self) -> None:
@@ -1189,6 +1197,12 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(status, "HTTP/1.1 400 Bad Request")
 
+        status_head_bad, _, body_head_bad = parse_response(
+            self.send_raw(b"HEAD /search?q=%00 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status_head_bad, "HTTP/1.1 400 Bad Request")
+        self.assertEqual(body_head_bad, b"")
+
         status_post, _, _ = parse_response(
             self.send_raw(b"POST /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
@@ -1201,9 +1215,9 @@ class BzotSearchIntegrationTest(unittest.TestCase):
 
     # Testing whether HEAD /search returns matching headers/Content-Length with an empty body.
     def test_search_head_and_headers(self) -> None:
-        _, get_headers, get_body = (
-            lambda r: (r[0], r[1], r[2])
-        )(parse_response(self.send_raw(b"GET /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")))
+        _, get_headers, get_body = parse_response(
+            self.send_raw(b"GET /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
         status, headers, body = parse_response(
             self.send_raw(b"HEAD /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
@@ -1261,6 +1275,61 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=3)
             self.assertEqual(proc.returncode, 0)
+
+    # Testing whether bzot -I inspects the docroot index without listening and -q runs a one-shot query.
+    def test_search_inspect_cli(self) -> None:
+        res_stats = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-I"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        self.assertIn("Documents indexed : 5", res_stats.stdout)
+        self.assertIn("Distinct terms    :", res_stats.stdout)
+        self.assertIn("Total postings    :", res_stats.stdout)
+        self.assertIn("Extracted text    :", res_stats.stdout)
+        self.assertIn("Estimated index   :", res_stats.stdout)
+        self.assertIn("Build time        :", res_stats.stdout)
+        self.assertIn("1 noindex", res_stats.stdout)
+
+        res_query = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-I", "-q", "server"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        self.assertIn('Query: "server" (4 total matches, showing 4):', res_query.stdout)
+        self.assertIn("1. [", res_query.stdout)
+        self.assertIn("/posts/c-server/", res_query.stdout)
+
+        res_miss = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-I", "-q", "nonexistentword"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        self.assertIn('Query: "nonexistentword" (0 matches)', res_miss.stdout)
+
+        bad_q = subprocess.run(
+            [BZOT_BIN, "-q", "server"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(bad_q.returncode, 0)
+        self.assertIn("-q", bad_q.stderr)
+
+        conflict = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-I", "-P", "alice"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("-I", conflict.stderr)
 
 
 if __name__ == "__main__":
