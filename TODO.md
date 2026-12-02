@@ -61,5 +61,23 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [ ] HTTP Range requests (`206 Partial Content`): advertise `Accept-Ranges: bytes` and support single-range `Range: bytes=start-end` using `lseek`/`fseeko` + `Content-Range` (plus `416 Range Not Satisfiable`) for audio/video scrubbing (Safari/mobile) and resumable downloads
 - [ ] Pre-compressed static assets (`.br` / `.gz` on disk, zero dependencies): when `Accept-Encoding` includes `br` or `gzip` and `<file>.br` or `<file>.gz` exists on disk, serve the pre-compressed file directly with `Content-Encoding` and `Vary: Accept-Encoding` while keeping the original `Content-Type`
 
+## Phase 6: Search Engine
+
+### Phase 6.1: Offline Search Engine (`lib/search`)
+- [x] Lightweight single-pass HTML extractor (`<title>`, `<h1>`, `<h2>`, `<body>`, entity decoding, `<meta name="robots" content="noindex">` opt-out, skipping comments/`<script>`/`<style>`/`<noscript>`/`<svg>`, and malformed-HTML recovery for unclosed tags/bare `<`)
+- [x] Recursive docroot `.html` scanner (regular files only; skip symlinks, dotfiles/dot-dirs, and root `404.html`; cap at 4096 docs / 2 MiB per file)
+- [x] UTF-8 Latin accent-folding tokenizer (min 2 chars) and RAM inverted index with BM25 ranking, field boosts (`<title>` > `<h1>` > `<h2>` > `<body>`), multi-word AND, prefix matching, and plain-text snippets
+- [x] C unit tests in `tests/test_unit.c` verified under `make asan`
+
+### Phase 6.2: HTTP JSON Endpoint (`/search`)
+- [ ] Opt-in `-S` CLI flag (`404` when disabled) and startup indexing before `fork()` (CoW shared across workers)
+- [ ] `GET`/`HEAD /search?q=...&limit=...` JSON response with strict escaping, Basic Auth `-A` protection, `Cache-Control` (`private, no-store` with auth / `public, max-age=60` without), and query limits (200 bytes / 8 terms, `limit` default 10 / max 50)
+- [ ] Python integration tests (`TLS=1` and `TLS=0`)
+
+### Phase 6.3: `SIGHUP` Hot-Reload, Docs & Release (`0.6.0`)
+- [ ] Async-signal-safe `SIGHUP` hot index reload in parent `poll()` loop (keeping previous index if rebuild fails) and `systemd` `ExecReload`
+- [ ] `SIGHUP` hot-reload integration test
+- [ ] Update `README.md` (including CLI `-S`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, and malformed-HTML recovery rules), `ChangeLog`, and bump version to `0.6.0`
+
 ## Future Ideas (maybe)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)

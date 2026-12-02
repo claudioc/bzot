@@ -12,7 +12,7 @@ UNAME_S := $(shell uname -s)
 # -fstack-protector-strong   : stack canaries to catch stack buffer overflows
 # -fPIE                      : emit position-independent code for ASLR
 CFLAGS := -Wall -Wextra -O2 -g -MMD -MP -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
-LDFLAGS :=
+LDFLAGS := -lm
 
 # Linux-only linker hardening (macOS links PIE and non-lazy/read-only segments by default):
 # -pie                       : build a Position-Independent Executable (ASLR for main binary)
@@ -41,12 +41,12 @@ ifeq ($(TLS),1)
 endif
 
 PROG := bzot
-SRCS := main.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c
+SRCS := main.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c
 OBJS := $(SRCS:.c=.o)
 DEPS := $(OBJS:.o=.d)
 
 UNIT_TEST := tests/test_unit
-UNIT_SRCS := tests/test_unit.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c
+UNIT_SRCS := tests/test_unit.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c
 
 $(PROG): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -81,7 +81,7 @@ test: $(PROG) $(UNIT_TEST)
 # UndefinedBehaviorSanitizer (integer overflow, invalid shifts, etc.) enabled.
 # Uses -O1 and -fno-omit-frame-pointer for fast, readable stack traces.
 asan:
-	$(CC) -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. $(if $(filter 1,$(TLS)),-DBZOT_USE_TLS $(OPENSSL_CFLAGS)) -o $(UNIT_TEST) $(UNIT_SRCS) $(OPENSSL_LDFLAGS)
+	$(CC) -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. $(if $(filter 1,$(TLS)),-DBZOT_USE_TLS $(OPENSSL_CFLAGS)) -o $(UNIT_TEST) $(UNIT_SRCS) $(OPENSSL_LDFLAGS) -lm
 	./$(UNIT_TEST)
 
 clean:

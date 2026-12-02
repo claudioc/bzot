@@ -22,6 +22,7 @@
 #include "lib/http.h"
 #include "lib/mem.h"
 #include "lib/net.h"
+#include "lib/search.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -624,6 +625,286 @@ static void test_secure_zero(void) {
   mem_secure_zero(buf, 0);
 }
 
+/* Testing whether search_normalize_token lowercases ASCII, folds Latin accents, and truncates safely. */
+static void test_search_normalize(void) {
+  char out[64];
+
+  assert(search_normalize_token("Hello!", 6, out, sizeof(out)) == 5);
+  assert(strcmp(out, "hello") == 0);
+
+  assert(search_normalize_token("caff\xc3\xa8", 6, out, sizeof(out)) == 5);
+  assert(strcmp(out, "caffe") == 0);
+
+  assert(search_normalize_token("\xc3\x80\xc3\x88\xc3\x8c\xc3\x92\xc3\x99\xc3\xa7\xc3\xb1\xc3\xbc",
+                                16,
+                                out,
+                                sizeof(out)) == 8);
+  assert(strcmp(out, "aeioucnu") == 0);
+
+  char tiny[4];
+  assert(search_normalize_token("abcdef", 6, tiny, sizeof(tiny)) == 3);
+  assert(strcmp(tiny, "abc") == 0);
+}
+
+/* Testing whether search_extract_html parses fields, skips non-content tags, decodes entities, and detects noindex. */
+static void test_search_extract_html(void) {
+  const char *html =
+      "<!DOCTYPE html><html><head>"
+      "<title>Blogging &amp; C&#x20;Code</title>"
+      "<style>body { color: red; }</style>"
+      "<script>var hidden = 'should_not_appear';</script>"
+      "<meta name=\"robots\" content=\"noindex, nofollow\">"
+      "</head><body>"
+      "<!-- secret comment -->"
+      "<svg><text>svgtext</text></svg>"
+      "<noscript>enable js</noscript>"
+      "<h1>Main&nbsp;Heading</h1>"
+      "<h2>Sub&#232;</h2>"
+      "<p>First</p><p>Second &#xE9;!</p>"
+      "</body></html>";
+
+  search_html_doc_t doc;
+  assert(search_extract_html(html, strlen(html), &doc) == 0);
+  assert(doc.noindex == true);
+  assert(strcmp(doc.title, "Blogging & C Code") == 0);
+  assert(strcmp(doc.h1, "Main Heading") == 0);
+  assert(strcmp(doc.h2, "Sub\xc3\xa8") == 0);
+  assert(strcmp(doc.body, "Main Heading Sub\xc3\xa8 First Second \xc3\xa9!") == 0);
+  assert(strstr(doc.body, "should_not_appear") == NULL);
+  assert(strstr(doc.body, "svgtext") == NULL);
+  assert(strstr(doc.body, "enable js") == NULL);
+  assert(strstr(doc.body, "secret comment") == NULL);
+  search_html_doc_free(&doc);
+
+  const char *plain = "<html><head><title>Home</title></head><body><p>a</p><p>b</p></body></html>";
+  assert(search_extract_html(plain, strlen(plain), &doc) == 0);
+  assert(doc.noindex == false);
+  assert(strcmp(doc.title, "Home") == 0);
+  assert(strcmp(doc.body, "a b") == 0);
+  search_html_doc_free(&doc);
+}
+
+/* Testing whether search_extract_html recovers cleanly from unclosed tags, bare '<', and truncated markup. */
+static void test_search_extract_broken_html(void) {
+  search_html_doc_t doc;
+
+  /* 1. Missing </title> before </head><body> */
+  const char *no_title_close =
+      "<html><head><title>Broken Title</head><body><p>Body text</p></body></html>";
+  assert(search_extract_html(no_title_close, strlen(no_title_close), &doc) == 0);
+  assert(strcmp(doc.title, "Broken Title") == 0);
+  assert(strcmp(doc.body, "Body text") == 0);
+  search_html_doc_free(&doc);
+
+  /* 2. Missing </title> before <meta> and <style> inside <head> */
+  const char *title_then_meta =
+      "<html><head><title>Short Title<meta name=\"robots\" content=\"noindex\">"
+      "<style>body{display:none}</style></head><body><p>Kept body</p></body></html>";
+  assert(search_extract_html(title_then_meta, strlen(title_then_meta), &doc) == 0);
+  assert(doc.noindex == true);
+  assert(strcmp(doc.title, "Short Title") == 0);
+  assert(strcmp(doc.body, "Kept body") == 0);
+  search_html_doc_free(&doc);
+
+  /* 3. Missing </title>, </head>, and <body> before <h1> */
+  const char *missing_head_body = "<html><head><title>Only Title<h1>Main Head</h1><p>Para</p>";
+  assert(search_extract_html(missing_head_body, strlen(missing_head_body), &doc) == 0);
+  assert(strcmp(doc.title, "Only Title") == 0);
+  assert(strcmp(doc.h1, "Main Head") == 0);
+  assert(strcmp(doc.body, "Main Head Para") == 0);
+  search_html_doc_free(&doc);
+
+  /* 4. Missing </h1> and </h2>, while preserving <br> inside headings */
+  const char *unclosed_headings =
+      "<body><h1>Head1<h2>Head2<p>Paragraph</p><h1>Line1<br>Line2</h1></body>";
+  assert(search_extract_html(unclosed_headings, strlen(unclosed_headings), &doc) == 0);
+  assert(strcmp(doc.h1, "Head1 Line1 Line2") == 0);
+  assert(strcmp(doc.h2, "Head2") == 0);
+  assert(strcmp(doc.body, "Head1 Head2 Paragraph Line1 Line2") == 0);
+  search_html_doc_free(&doc);
+
+  /* 5. Bare '<' in text and trailing '<' at EOF */
+  const char *bare_lt = "<p>Check 1 < 2 and x < 10 and 3 <</p><";
+  assert(search_extract_html(bare_lt, strlen(bare_lt), &doc) == 0);
+  assert(strcmp(doc.body, "Check 1 < 2 and x < 10 and 3 < <") == 0);
+  search_html_doc_free(&doc);
+
+  /* 6. Unclosed comment, unclosed <script>, unclosed <tag, and truncated entity */
+  const char *unclosed_tail = "<p>Hello &amp</p><!-- never closed";
+  assert(search_extract_html(unclosed_tail, strlen(unclosed_tail), &doc) == 0);
+  assert(strcmp(doc.body, "Hello &amp") == 0);
+  search_html_doc_free(&doc);
+
+  const char *unclosed_script = "<p>Visible</p><script>var x = 1;";
+  assert(search_extract_html(unclosed_script, strlen(unclosed_script), &doc) == 0);
+  assert(strcmp(doc.body, "Visible") == 0);
+  search_html_doc_free(&doc);
+
+  const char *unclosed_tag = "<p>Before</p><div class=\"oops";
+  assert(search_extract_html(unclosed_tag, strlen(unclosed_tag), &doc) == 0);
+  assert(strcmp(doc.body, "Before") == 0);
+  search_html_doc_free(&doc);
+}
+
+/* Writes content to base/relpath (creating parent directory if needed) for test fixtures. */
+static void write_fixture(const char *base, const char *relpath, const char *content) {
+  char full[PATH_MAX + 64];
+  assert((size_t)snprintf(full, sizeof(full), "%s/%s", base, relpath) < sizeof(full));
+  FILE *f = fopen(full, "w");
+  assert(f != NULL);
+  fputs(content, f);
+  fclose(f);
+}
+
+/* Testing whether search_build_index and search_query rank fields, handle accents/prefix/AND, and exclude hidden/symlinked files. */
+static void test_search_index_and_query(void) {
+  char tmp_template[] = "/tmp/bzot_search_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+
+  char root_real[PATH_MAX];
+  assert(realpath(tmpdir, root_real) != NULL);
+
+  const char *dirs[] = {
+      "posts",
+      "posts/c-server",
+      "posts/notes",
+      "posts/heading",
+      "posts/subhead",
+      "posts/hidden",
+      ".secret",
+  };
+  for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+    char dpath[PATH_MAX + 32];
+    assert((size_t)snprintf(dpath, sizeof(dpath), "%s/%s", root_real, dirs[i]) < sizeof(dpath));
+    assert(mkdir(dpath, 0755) == 0);
+  }
+
+  write_fixture(root_real,
+                "index.html",
+                "<html><head><title>Home</title></head><body><p>Welcome to the blog</p></body></html>");
+  write_fixture(root_real,
+                "posts/c-server/index.html",
+                "<html><head><title>C HTTP Server</title></head><body>"
+                "<h1>Intro</h1><h2>Details</h2>"
+                "<p>Writing a tiny server in C while drinking caff\xc3\xa8 and studying cryptography.</p>"
+                "</body></html>");
+  write_fixture(root_real,
+                "posts/heading/index.html",
+                "<html><head><title>Heading Post</title></head><body>"
+                "<h1>Server Architecture</h1><p>Overview of sockets.</p>"
+                "</body></html>");
+  write_fixture(root_real,
+                "posts/subhead/index.html",
+                "<html><head><title>Subhead Post</title></head><body>"
+                "<h2>Server Notes</h2><p>Overview of threads.</p>"
+                "</body></html>");
+  write_fixture(root_real,
+                "posts/notes/index.html",
+                "<html><head><title>Random Notes</title></head><body>"
+                "<p>This server note mentions a server once in the body text.</p>"
+                "</body></html>");
+  write_fixture(root_real,
+                "posts/hidden/index.html",
+                "<html><head><title>Hidden Server</title>"
+                "<meta name=\"robots\" content=\"noindex\"></head>"
+                "<body><p>Secret server page</p></body></html>");
+  write_fixture(root_real,
+                "404.html",
+                "<html><head><title>404 Server Error</title></head><body><p>Missing</p></body></html>");
+  write_fixture(root_real,
+                ".secret/index.html",
+                "<html><head><title>Dotdir Server</title></head><body><p>Hidden</p></body></html>");
+
+  char link_path[PATH_MAX + 32];
+  assert((size_t)snprintf(link_path, sizeof(link_path), "%s/symlink.html", root_real) <
+         sizeof(link_path));
+  assert(symlink("index.html", link_path) == 0);
+
+  search_index_t *idx = search_build_index(root_real);
+  assert(idx != NULL);
+  assert(search_doc_count(idx) == 5);
+  assert(search_term_count(idx) > 0);
+
+  /* Ranking: <title> match > <h1> match > <h2> match > <body>-only match */
+  search_results_t res;
+  assert(search_query(idx, "server", 10, &res) == 0);
+  assert(res.total == 4);
+  assert(res.count == 4);
+  assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  assert(strcmp(res.hits[0].title, "C HTTP Server") == 0);
+  assert(strcmp(res.hits[1].url, "/posts/heading/") == 0);
+  assert(strcmp(res.hits[2].url, "/posts/subhead/") == 0);
+  assert(strcmp(res.hits[3].url, "/posts/notes/") == 0);
+  search_results_free(&res);
+
+  /* Limit clamping: total reflects all matches while count respects limit */
+  assert(search_query(idx, "server", 2, &res) == 0);
+  assert(res.total == 4);
+  assert(res.count == 2);
+  search_results_free(&res);
+
+  /* Accent folding + snippet extraction */
+  assert(search_query(idx, "caffe", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  assert(strstr(res.hits[0].snippet, "caff\xc3\xa8") != NULL);
+  search_results_free(&res);
+
+  /* Prefix matching */
+  assert(search_query(idx, "crypt", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  search_results_free(&res);
+
+  /* Multi-word AND semantics */
+  assert(search_query(idx, "server cryptography", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  search_results_free(&res);
+
+  assert(search_query(idx, "server nonexistent", 10, &res) == 0);
+  assert(res.total == 0);
+  assert(res.count == 0);
+  assert(res.hits == NULL);
+  search_results_free(&res);
+
+  /* Empty and 1-character queries return 0 matches */
+  assert(search_query(idx, "a", 10, &res) == 0);
+  assert(res.total == 0);
+  search_results_free(&res);
+  assert(search_query(idx, "", 10, &res) == 0);
+  assert(res.total == 0);
+  search_results_free(&res);
+
+  search_free(idx);
+
+  /* Clean up temporary fixture tree */
+  const char *files_to_rm[] = {
+      "symlink.html",
+      "index.html",
+      "404.html",
+      "posts/c-server/index.html",
+      "posts/heading/index.html",
+      "posts/subhead/index.html",
+      "posts/notes/index.html",
+      "posts/hidden/index.html",
+      ".secret/index.html",
+  };
+  for (size_t i = 0; i < sizeof(files_to_rm) / sizeof(files_to_rm[0]); i++) {
+    char fpath[PATH_MAX + 64];
+    assert((size_t)snprintf(fpath, sizeof(fpath), "%s/%s", root_real, files_to_rm[i]) <
+           sizeof(fpath));
+    unlink(fpath);
+  }
+  for (size_t i = sizeof(dirs) / sizeof(dirs[0]); i > 0; i--) {
+    char dpath[PATH_MAX + 32];
+    assert((size_t)snprintf(dpath, sizeof(dpath), "%s/%s", root_real, dirs[i - 1]) < sizeof(dpath));
+    rmdir(dpath);
+  }
+  rmdir(root_real);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -642,6 +923,10 @@ int main(void) {
   test_auth_validation();
   test_auth_htpasswd_and_verify();
   test_secure_zero();
+  test_search_normalize();
+  test_search_extract_html();
+  test_search_extract_broken_html();
+  test_search_index_and_query();
 
   puts("All C unit tests passed.");
   return 0;
