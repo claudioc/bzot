@@ -29,6 +29,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -994,5 +996,299 @@ int http_serve_file(net_conn_t *conn,
   }
 
   close(fd);
+  return 200;
+}
+
+int http_query_param(const char *query, const char *key, char *out, size_t out_size) {
+  if (out != NULL && out_size > 0) {
+    out[0] = '\0';
+  }
+  if (key == NULL || key[0] == '\0' || out == NULL || out_size == 0) {
+    return -1;
+  }
+  if (query == NULL || query[0] == '\0') {
+    return 0;
+  }
+
+  size_t key_len = strlen(key);
+  const char *p = query;
+
+  while (*p != '\0') {
+    const char *seg_end = strchr(p, '&');
+    if (seg_end == NULL) {
+      seg_end = p + strlen(p);
+    }
+
+    const char *eq = memchr(p, '=', (size_t)(seg_end - p));
+    size_t seg_klen = (eq != NULL) ? (size_t)(eq - p) : (size_t)(seg_end - p);
+
+    if (seg_klen == key_len && memcmp(p, key, key_len) == 0) {
+      if (eq == NULL) {
+        out[0] = '\0';
+        return 1;
+      }
+
+      size_t pos = 0;
+      const char *v = eq + 1;
+      while (v < seg_end) {
+        unsigned char decoded;
+        if (*v == '+') {
+          decoded = ' ';
+          v++;
+        } else if (*v == '%') {
+          if (v + 2 >= seg_end) {
+            out[0] = '\0';
+            return -1;
+          }
+          int hi = hex_value(v[1]);
+          int lo = hex_value(v[2]);
+          if (hi < 0 || lo < 0) {
+            out[0] = '\0';
+            return -1;
+          }
+          decoded = (unsigned char)((hi << 4) | lo);
+          if (decoded == 0) {
+            out[0] = '\0';
+            return -1;
+          }
+          v += 3;
+        } else {
+          decoded = (unsigned char)*v++;
+        }
+
+        if (pos + 1 >= out_size) {
+          out[0] = '\0';
+          return -1;
+        }
+        out[pos++] = (char)decoded;
+      }
+      out[pos] = '\0';
+      return 1;
+    }
+
+    if (*seg_end == '\0') {
+      break;
+    }
+    p = seg_end + 1;
+  }
+
+  return 0;
+}
+
+typedef struct {
+  char *data;
+  size_t len;
+  size_t cap;
+} json_buf_t;
+
+/* Appends n bytes from s into jb, growing the buffer exponentially on demand. */
+static bool json_buf_append(json_buf_t *jb, const char *s, size_t n) {
+  if (n > SIZE_MAX - jb->len - 1) {
+    return false;
+  }
+  size_t needed = jb->len + n + 1;
+  if (needed > jb->cap) {
+    size_t new_cap = (jb->cap == 0) ? 512 : jb->cap;
+    while (new_cap < needed) {
+      if (new_cap > SIZE_MAX / 2) {
+        return false;
+      }
+      new_cap *= 2;
+    }
+    char *grown = realloc(jb->data, new_cap);
+    if (grown == NULL) {
+      return false;
+    }
+    jb->data = grown;
+    jb->cap = new_cap;
+  }
+  if (n > 0) {
+    memcpy(jb->data + jb->len, s, n);
+    jb->len += n;
+  }
+  jb->data[jb->len] = '\0';
+  return true;
+}
+
+/* Appends a NUL-terminated string (or empty string if NULL) into jb. */
+static bool json_buf_append_str(json_buf_t *jb, const char *s) {
+  if (s == NULL) {
+    return json_buf_append(jb, "", 0);
+  }
+  return json_buf_append(jb, s, strlen(s));
+}
+
+/*
+ * Appends s as a quoted JSON string literal, escaping quotes, backslashes, and
+ * control characters while replacing invalid UTF-8 byte sequences with U+FFFD.
+ */
+static bool json_buf_append_escaped(json_buf_t *jb, const char *s) {
+  static const char hex_lower[] = "0123456789abcdef";
+  if (!json_buf_append(jb, "\"", 1)) {
+    return false;
+  }
+
+  const unsigned char *p = (const unsigned char *)(s != NULL ? s : "");
+  while (*p != '\0') {
+    unsigned char c = *p;
+    if (c == '"') {
+      if (!json_buf_append(jb, "\\\"", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\\') {
+      if (!json_buf_append(jb, "\\\\", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\b') {
+      if (!json_buf_append(jb, "\\b", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\f') {
+      if (!json_buf_append(jb, "\\f", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\n') {
+      if (!json_buf_append(jb, "\\n", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\r') {
+      if (!json_buf_append(jb, "\\r", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c == '\t') {
+      if (!json_buf_append(jb, "\\t", 2)) {
+        return false;
+      }
+      p++;
+    } else if (c < 0x20) {
+      char esc[6] = {'\\', 'u', '0', '0', hex_lower[c >> 4], hex_lower[c & 0x0F]};
+      if (!json_buf_append(jb, esc, sizeof(esc))) {
+        return false;
+      }
+      p++;
+    } else if (c < 0x80) {
+      if (!json_buf_append(jb, (const char *)p, 1)) {
+        return false;
+      }
+      p++;
+    } else {
+      /* Validate UTF-8 multi-byte sequence so output is always valid UTF-8 JSON */
+      size_t seq_len = 0;
+      if (c >= 0xC2 && c <= 0xDF && (p[1] & 0xC0) == 0x80) {
+        seq_len = 2;
+      } else if (c >= 0xE0 && c <= 0xEF && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        if (!((c == 0xE0 && p[1] < 0xA0) || (c == 0xED && p[1] >= 0xA0))) {
+          seq_len = 3;
+        }
+      } else if (c >= 0xF0 && c <= 0xF4 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+                 (p[3] & 0xC0) == 0x80) {
+        if (!((c == 0xF0 && p[1] < 0x90) || (c == 0xF4 && p[1] > 0x8F))) {
+          seq_len = 4;
+        }
+      }
+
+      if (seq_len > 0) {
+        if (!json_buf_append(jb, (const char *)p, seq_len)) {
+          return false;
+        }
+        p += seq_len;
+      } else {
+        if (!json_buf_append(jb, "\xEF\xBF\xBD", 3)) {
+          return false;
+        }
+        p++;
+      }
+    }
+  }
+
+  return json_buf_append(jb, "\"", 1);
+}
+
+int http_send_search_json(net_conn_t *conn,
+                          const char *query,
+                          const search_results_t *res,
+                          bool is_head,
+                          const char *server_header,
+                          bool is_private) {
+  json_buf_t jb = {0};
+  size_t total = (res != NULL) ? res->total : 0;
+  size_t count = (res != NULL) ? res->count : 0;
+
+  char total_buf[64];
+  int tlen = snprintf(total_buf, sizeof(total_buf), ",\"total\":%zu,\"results\":[", total);
+  if (tlen < 0 || (size_t)tlen >= sizeof(total_buf)) {
+    http_send_error(conn, 500, NULL, is_head, server_header);
+    return 500;
+  }
+
+  bool ok = json_buf_append_str(&jb, "{\"query\":") &&
+            json_buf_append_escaped(&jb, query ? query : "") &&
+            json_buf_append(&jb, total_buf, (size_t)tlen);
+
+  for (size_t i = 0; ok && i < count; i++) {
+    const search_hit_t *hit = &res->hits[i];
+    double score = isfinite(hit->score) ? hit->score : 0.0;
+    char score_buf[64];
+    int slen = snprintf(score_buf, sizeof(score_buf), ",\"score\":%.4f}", score);
+    if (slen < 0 || (size_t)slen >= sizeof(score_buf)) {
+      ok = false;
+      break;
+    }
+
+    ok = (i == 0 || json_buf_append(&jb, ",", 1)) &&
+         json_buf_append_str(&jb, "{\"url\":") &&
+         json_buf_append_escaped(&jb, hit->url) &&
+         json_buf_append_str(&jb, ",\"title\":") &&
+         json_buf_append_escaped(&jb, hit->title) &&
+         json_buf_append_str(&jb, ",\"snippet\":") &&
+         json_buf_append_escaped(&jb, hit->snippet) &&
+         json_buf_append(&jb, score_buf, (size_t)slen);
+  }
+
+  if (ok) {
+    ok = json_buf_append_str(&jb, "]}");
+  }
+
+  if (!ok) {
+    free(jb.data);
+    http_send_error(conn, 500, NULL, is_head, server_header);
+    return 500;
+  }
+
+  const char *cache_ctrl = is_private ? "private, no-store" : "public, max-age=60";
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
+  char srv_line[160];
+  format_server_header(server_header, srv_line, sizeof(srv_line));
+
+  char header[1024];
+  int hlen = snprintf(
+      header,
+      sizeof(header),
+      "HTTP/1.1 200 OK\r\n"
+      "%s%s" SECURITY_HEADERS
+      "Content-Type: application/json; charset=utf-8\r\n"
+      "Content-Length: %zu\r\n"
+      "Cache-Control: %s\r\n"
+      "Connection: close\r\n"
+      "\r\n",
+      date_line,
+      srv_line,
+      jb.len,
+      cache_ctrl);
+
+  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
+    if (net_conn_write_all(conn, header, (size_t)hlen) >= 0 && !is_head && jb.len > 0) {
+      net_conn_write_all(conn, jb.data, jb.len);
+    }
+  }
+
+  free(jb.data);
   return 200;
 }

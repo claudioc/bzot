@@ -21,6 +21,7 @@
 #define BZOT_HTTP_H
 
 #include "net.h"
+#include "search.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -134,5 +135,27 @@ int http_serve_file(net_conn_t *conn,
                     const http_request_t *req,
                     const char *server_header,
                     bool is_private);
+
+/*
+ * Extracts and decodes the first occurrence of query parameter `key` from a
+ * raw (percent-encoded, without leading '?') query string into `out`.
+ * Decodes '+' as space and %XX sequences (rejecting %00 and malformed escapes).
+ * Returns 1 if found and decoded, 0 if not present (out set to ""), or -1 on
+ * malformed percent-encoding or buffer overflow.
+ */
+int http_query_param(const char *query, const char *key, char *out, size_t out_size);
+
+/*
+ * Serializes search results as a UTF-8 JSON HTTP/1.1 200 OK response over conn.
+ * Emits Date, optional Server, security headers, Content-Type: application/json; charset=utf-8,
+ * Content-Length, and Cache-Control (private, no-store if is_private, else public, max-age=60).
+ * Omits body on HEAD requests. Returns HTTP status sent (200 or 500 on OOM).
+ */
+int http_send_search_json(net_conn_t *conn,
+                          const char *query,
+                          const search_results_t *res,
+                          bool is_head,
+                          const char *server_header,
+                          bool is_private);
 
 #endif /* BZOT_HTTP_H */

@@ -905,6 +905,107 @@ static void test_search_index_and_query(void) {
   rmdir(root_real);
 }
 
+/* Testing whether http_query_param extracts, decodes, rejects invalid escapes, and avoids key prefix collisions. */
+static void test_http_query_param(void) {
+  char val[128];
+
+  assert(http_query_param("q=hello+world&limit=5", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "hello world") == 0);
+  assert(http_query_param("q=hello+world&limit=5", "limit", val, sizeof(val)) == 1);
+  assert(strcmp(val, "5") == 0);
+
+  assert(http_query_param("q=caff%C3%A8&other=1", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "caff\xc3\xa8") == 0);
+
+  assert(http_query_param("a=1&b=2", "q", val, sizeof(val)) == 0);
+  assert(strcmp(val, "") == 0);
+  assert(http_query_param(NULL, "q", val, sizeof(val)) == 0);
+  assert(http_query_param("", "q", val, sizeof(val)) == 0);
+
+  assert(http_query_param("q", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "") == 0);
+  assert(http_query_param("q=", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "") == 0);
+
+  assert(http_query_param("q=first&q=second", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "first") == 0);
+  assert(http_query_param("qq=bad&q=good", "q", val, sizeof(val)) == 1);
+  assert(strcmp(val, "good") == 0);
+
+  assert(http_query_param("q=abc%00def", "q", val, sizeof(val)) == -1);
+  assert(http_query_param("q=bad%ZZ", "q", val, sizeof(val)) == -1);
+  assert(http_query_param("q=short%2", "q", val, sizeof(val)) == -1);
+
+  char tiny[4];
+  assert(http_query_param("q=abcd", "q", tiny, sizeof(tiny)) == -1);
+}
+
+/* Reads all available bytes from a closed-peer socket fd into buf (always NUL-terminated). */
+static size_t read_sock_all(int fd, char *buf, size_t buf_size) {
+  size_t total = 0;
+  while (total + 1 < buf_size) {
+    ssize_t n = read(fd, buf + total, buf_size - 1 - total);
+    if (n <= 0) {
+      break;
+    }
+    total += (size_t)n;
+  }
+  buf[total] = '\0';
+  return total;
+}
+
+/* Testing whether http_send_search_json escapes JSON cleanly, sanitizes invalid UTF-8, sets Cache-Control, and handles HEAD. */
+static void test_http_send_search_json(void) {
+  search_hit_t hit;
+  memset(&hit, 0, sizeof(hit));
+  hit.url = "/p/";
+  hit.title = "A \"Quote\" \\ Line\n\x07 \xff";
+  snprintf(hit.snippet, sizeof(hit.snippet), "Snippet\twith \"quotes\"");
+  hit.score = 3.5;
+
+  search_results_t res = {.hits = &hit, .count = 1, .total = 2};
+
+  int fds[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  net_conn_t conn = {.fd = fds[0], .tls = NULL};
+  assert(http_send_search_json(&conn, "q\"\\", &res, false, "bzot/test", false) == 200);
+  close(fds[0]);
+
+  char raw[4096];
+  size_t n = read_sock_all(fds[1], raw, sizeof(raw));
+  close(fds[1]);
+  assert(n > 0);
+  assert(strncmp(raw, "HTTP/1.1 200 OK\r\n", 17) == 0);
+  assert(strstr(raw, "Content-Type: application/json; charset=utf-8\r\n") != NULL);
+  assert(strstr(raw, "X-Content-Type-Options: nosniff\r\n") != NULL);
+  assert(strstr(raw, "Cache-Control: public, max-age=60\r\n") != NULL);
+
+  const char *body = strstr(raw, "\r\n\r\n");
+  assert(body != NULL);
+  body += 4;
+  assert(strstr(body, "\"query\":\"q\\\"\\\\\"") != NULL);
+  assert(strstr(body, "\"total\":2") != NULL);
+  assert(strstr(body, "\"url\":\"/p/\"") != NULL);
+  assert(strstr(body, "\"title\":\"A \\\"Quote\\\" \\\\ Line\\n\\u0007 \xef\xbf\xbd\"") != NULL);
+  assert(strstr(body, "\"snippet\":\"Snippet\\twith \\\"quotes\\\"\"") != NULL);
+  assert(strstr(body, "\"score\":3.5000") != NULL);
+
+  /* HEAD + private cache mode */
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  conn.fd = fds[0];
+  conn.tls = NULL;
+  assert(http_send_search_json(&conn, "q", &res, true, "bzot/test", true) == 200);
+  close(fds[0]);
+
+  n = read_sock_all(fds[1], raw, sizeof(raw));
+  close(fds[1]);
+  assert(n > 0);
+  assert(strstr(raw, "Cache-Control: private, no-store\r\n") != NULL);
+  const char *hbody = strstr(raw, "\r\n\r\n");
+  assert(hbody != NULL);
+  assert(hbody[4] == '\0');
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -913,6 +1014,8 @@ int main(void) {
   test_write_all_closed_peer();
   test_set_timeouts();
   test_url_decode();
+  test_http_query_param();
+  test_http_send_search_json();
   test_parse_request();
   test_build_location();
   test_mime_type();

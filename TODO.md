@@ -70,9 +70,9 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [x] C unit tests in `tests/test_unit.c` verified under `make asan`
 
 ### Phase 6.2: HTTP JSON Endpoint (`/search`)
-- [ ] Opt-in `-S` CLI flag (`404` when disabled) and startup indexing before `fork()` (CoW shared across workers)
-- [ ] `GET`/`HEAD /search?q=...&limit=...` JSON response with strict escaping, Basic Auth `-A` protection, `Cache-Control` (`private, no-store` with auth / `public, max-age=60` without), and query limits (200 bytes / 8 terms, `limit` default 10 / max 50)
-- [ ] Python integration tests (`TLS=1` and `TLS=0`)
+- [x] Opt-in `-S` CLI flag (`404` when disabled) and startup indexing before `fork()` (CoW shared across workers)
+- [x] `GET`/`HEAD /search?q=...&limit=...` JSON response with strict escaping, Basic Auth `-A` protection, `Cache-Control` (`private, no-store` with auth / `public, max-age=60` without), and query limits (200 bytes / 8 terms, `limit` default 10 / max 50)
+- [x] Python integration tests (`TLS=1` and `TLS=0`)
 
 ### Phase 6.3: `SIGHUP` Hot-Reload, Docs & Release (`0.6.0`)
 - [ ] Async-signal-safe `SIGHUP` hot index reload in parent `poll()` loop (keeping previous index if rebuild fails) and `systemd` `ExecReload`

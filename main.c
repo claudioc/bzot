@@ -24,6 +24,7 @@
 #include "lib/http.h"
 #include "lib/mem.h"
 #include "lib/net.h"
+#include "lib/search.h"
 #include "lib/tls.h"
 #include "lib/version.h"
 
@@ -226,7 +227,7 @@ static void print_usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
-          "[-P user] [-u user] [-v] [-h]\n"
+          "[-P user] [-u user] [-S] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -240,6 +241,7 @@ static void print_usage(const char *prog) {
           "  -P user       Generate a bcrypt hash for user (writes to -A file or stdout)\n"
           "  -u user       Drop privileges to this user after binding socket\n"
           "                (required when started as root)\n"
+          "  -S            Enable in-memory full-text search endpoint (/search)\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -386,12 +388,85 @@ static void access_log(const char *client_ip, int status, const char *method, co
   fflush(stdout);
 }
 
+/* Clamps s to at most max_bytes without splitting a multi-byte UTF-8 sequence. */
+static size_t clamp_utf8_len(const char *s, size_t max_bytes) {
+  size_t len = strlen(s);
+  if (len <= max_bytes) {
+    return len;
+  }
+  size_t pos = max_bytes;
+  while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) {
+    pos--;
+  }
+  if (pos < max_bytes) {
+    unsigned char lead = (unsigned char)s[pos];
+    size_t seq_len = 1;
+    if ((lead & 0xE0) == 0xC0) {
+      seq_len = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+      seq_len = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+      seq_len = 4;
+    }
+    if (pos + seq_len > max_bytes) {
+      return pos;
+    }
+  }
+  return max_bytes;
+}
+
+/*
+ * Handles GET/HEAD /search?q=...&limit=... queries against the shared search index,
+ * validating query parameters, clamping query bytes/limits, and writing JSON.
+ */
+static int handle_search_request(net_conn_t *conn,
+                                 const http_request_t *req,
+                                 const search_index_t *search_idx,
+                                 const char *server_header,
+                                 bool is_private) {
+  bool is_head = (req->method == HTTP_METHOD_HEAD);
+
+  char qbuf[HTTP_MAX_PATH];
+  int q_rc = http_query_param(req->query, "q", qbuf, sizeof(qbuf));
+  if (q_rc < 0) {
+    http_send_error(conn, 400, NULL, is_head, server_header);
+    return 400;
+  }
+  qbuf[clamp_utf8_len(qbuf, SEARCH_MAX_QUERY_BYTES)] = '\0';
+
+  char lbuf[32];
+  int l_rc = http_query_param(req->query, "limit", lbuf, sizeof(lbuf));
+  if (l_rc < 0) {
+    http_send_error(conn, 400, NULL, is_head, server_header);
+    return 400;
+  }
+
+  size_t limit = SEARCH_DEFAULT_LIMIT;
+  if (l_rc == 1 && lbuf[0] != '\0') {
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(lbuf, &end, 10);
+    if (errno == 0 && end != lbuf && *end == '\0' && val > 0) {
+      limit = (val > (long)SEARCH_MAX_LIMIT) ? SEARCH_MAX_LIMIT : (size_t)val;
+    }
+  }
+
+  search_results_t results;
+  if (search_query(search_idx, qbuf, limit, &results) != 0) {
+    http_send_error(conn, 500, NULL, is_head, server_header);
+    return 500;
+  }
+
+  int status = http_send_search_json(conn, qbuf, &results, is_head, server_header, is_private);
+  search_results_free(&results);
+  return status;
+}
+
 /*
  * Handles a single client connection: applies I/O timeouts, runs the TLS
  * handshake if enabled, reads HTTP request headers up to MAX_REQUEST_SIZE,
  * rejects oversized headers with 431, parses the request, enforces Basic Auth
- * when configured, resolves the target path safely inside docroot_real, and
- * serves the static file or error.
+ * when configured, serves /search if enabled, or resolves and serves a static file.
  */
 static void handle_connection(int sockfd,
                               const char *client_ip,
@@ -399,7 +474,8 @@ static void handle_connection(int sockfd,
                               const char *server_header,
                               tls_ctx_t *tls_ctx,
                               const auth_store_t *auth_store,
-                              const char *auth_realm) {
+                              const char *auth_realm,
+                              const search_index_t *search_idx) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
   set_deadline(REQUEST_DEADLINE_SEC);
 
@@ -482,6 +558,13 @@ static void handle_connection(int sockfd,
   }
   mem_secure_zero(req.authorization, sizeof(req.authorization));
 
+  if (search_idx != NULL && strcmp(req.path, "/search") == 0) {
+    int status = handle_search_request(&conn, &req, search_idx, server_header, auth_store != NULL);
+    access_log(client_ip, status, method_str, req.path);
+    net_conn_close(&conn);
+    return;
+  }
+
   char resolved_path[PATH_MAX];
   bool needs_redirect = false;
   int status = http_resolve_path(
@@ -511,7 +594,7 @@ int main(int argc, char **argv) {
   bool realm_set = false;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Svh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -571,6 +654,9 @@ int main(int argc, char **argv) {
         break;
       case 'u':
         cfg.user = optarg;
+        break;
+      case 'S':
+        cfg.enable_search = true;
         break;
       case 'v':
         printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
@@ -706,6 +792,18 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
 
+  search_index_t *search_idx = NULL;
+  if (cfg.enable_search) {
+    search_idx = search_build_index(docroot_real);
+    if (search_idx == NULL) {
+      fprintf(stderr, "Failed to build search index for '%s'\n", docroot_real);
+      close(server_sockfd);
+      auth_free(auth_store);
+      tls_shutdown(tls_ctx);
+      return EXIT_FAILURE;
+    }
+  }
+
   printf("bzot %s serving %s on %s://%s:%d%s%s...\n",
          BZOT_VERSION,
          docroot_real,
@@ -714,6 +812,11 @@ int main(int argc, char **argv) {
          cfg.port,
          cfg.tls_client_ca ? " (client certificates required)" : "",
          auth_store ? " (basic auth enabled)" : "");
+  if (search_idx != NULL) {
+    printf("Search index ready: %zu docs, %zu terms\n",
+           search_doc_count(search_idx),
+           search_term_count(search_idx));
+  }
   fflush(stdout);
 
   time_t last_accept_error_log = 0;
@@ -791,8 +894,14 @@ int main(int argc, char **argv) {
       sigprocmask(SIG_SETMASK, &oldmask, NULL);
       setup_worker_deadline();
       close(server_sockfd);
-      handle_connection(
-          client_sockfd, client_ip, docroot_real, server_header, tls_ctx, auth_store, cfg.auth_realm);
+      handle_connection(client_sockfd,
+                        client_ip,
+                        docroot_real,
+                        server_header,
+                        tls_ctx,
+                        auth_store,
+                        cfg.auth_realm,
+                        search_idx);
       _exit(0);
     } else {
       active_workers++;
@@ -800,12 +909,19 @@ int main(int argc, char **argv) {
       close(client_sockfd);
     }
 #else
-    handle_connection(
-        client_sockfd, client_ip, docroot_real, server_header, tls_ctx, auth_store, cfg.auth_realm);
+    handle_connection(client_sockfd,
+                      client_ip,
+                      docroot_real,
+                      server_header,
+                      tls_ctx,
+                      auth_store,
+                      cfg.auth_realm,
+                      search_idx);
 #endif
   }
 
   close(server_sockfd);
+  search_free(search_idx);
   auth_free(auth_store);
   tls_shutdown(tls_ctx);
   puts("bzot shutting down.");

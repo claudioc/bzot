@@ -18,6 +18,7 @@
 
 import base64
 import concurrent.futures
+import json
 import os
 import shutil
 import signal
@@ -989,6 +990,277 @@ class BzotAuthIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n" + h1 + h2 + b"\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+
+class BzotSearchIntegrationTest(unittest.TestCase):
+    # Builds a temp blog docroot and launches bzot -S on a free local port.
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = os.path.join(cls.tmpdir.name, "www")
+
+        for rel in [
+            "posts/c-server",
+            "posts/heading",
+            "posts/subhead",
+            "posts/body-only",
+            "posts/hidden",
+            ".secret",
+        ]:
+            os.makedirs(os.path.join(cls.docroot, rel))
+
+        files = {
+            "index.html": (
+                b"<html><head><title>Home</title></head>"
+                b"<body><p>Welcome to the blog</p></body></html>"
+            ),
+            "posts/c-server/index.html": (
+                "<html><head><title>C HTTP \"Server\" \\ Notes</title></head><body>"
+                "<h1>Intro</h1><h2>Details</h2>"
+                "<p>Writing a tiny server in C while drinking caff\u00e8 and studying cryptography.</p>"
+                "</body></html>"
+            ).encode("utf-8"),
+            "posts/heading/index.html": (
+                b"<html><head><title>Notes</title></head><body>"
+                b"<h1>Server Guide</h1><p>Short guide.</p></body></html>"
+            ),
+            "posts/subhead/index.html": (
+                b"<html><head><title>Misc</title></head><body>"
+                b"<h1>Misc</h1><h2>Server Setup</h2><p>Quick steps.</p></body></html>"
+            ),
+            "posts/body-only/index.html": (
+                b"<html><head><title>Random</title></head><body>"
+                b"<p>Only the body mentions server once.</p></body></html>"
+            ),
+            "posts/hidden/index.html": (
+                b"<html><head><title>Hidden Server</title>"
+                b'<meta name="robots" content="noindex">'
+                b"</head><body><p>Hidden server post.</p></body></html>"
+            ),
+            "404.html": (
+                b"<html><head><title>Missing</title></head>"
+                b"<body><p>404 server error page</p></body></html>"
+            ),
+            ".secret/index.html": (
+                b"<html><head><title>Secret Server</title></head>"
+                b"<body><p>Secret server content</p></body></html>"
+            ),
+        }
+        for rel, content in files.items():
+            with open(os.path.join(cls.docroot, rel), "wb") as f:
+                f.write(content)
+
+        os.symlink(
+            os.path.join(cls.docroot, "index.html"),
+            os.path.join(cls.docroot, "posts", "link.html"),
+        )
+
+        cls.port = find_free_port()
+        cls.proc = subprocess.Popen(
+            [BZOT_BIN, "-p", str(cls.port), "-b", HOST, "-d", cls.docroot, "-S"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                out, err = cls.proc.communicate()
+                raise RuntimeError(f"bzot -S exited early ({cls.proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, cls.port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        cls.proc.kill()
+        raise RuntimeError("Timed out waiting for bzot -S to listen")
+
+    # Stops the search server cleanly and checks exit status.
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.send_signal(signal.SIGTERM)
+        out, err = cls.proc.communicate(timeout=3)
+        cls.tmpdir.cleanup()
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"Expected clean shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
+            )
+        if "Search index ready: 5 docs," not in out:
+            raise AssertionError(f"Missing startup search index count in stdout: {out!r}")
+
+    def send_raw(self, payload: bytes, port: int | None = None) -> bytes:
+        target_port = port if port is not None else self.port
+        with socket.create_connection((HOST, target_port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    def get_json(self, path: bytes, extra_headers: bytes = b"", port: int | None = None):
+        raw = self.send_raw(
+            b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n" + extra_headers + b"\r\n",
+            port=port,
+        )
+        status, headers, body = parse_response(raw)
+        return status, headers, json.loads(body.decode("utf-8"))
+
+    # Testing whether /search returns 404 when bzot is started without -S.
+    def test_search_disabled_returns_404(self) -> None:
+        port = find_free_port()
+        proc = subprocess.Popen(
+            [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", self.docroot],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((HOST, port), timeout=0.2):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            status, _, _ = parse_response(
+                self.send_raw(b"GET /search?q=blog HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+            )
+            self.assertEqual(status, "HTTP/1.1 404 Not Found")
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0)
+
+    # Testing whether field ranking, multi-word AND, prefix matching, accent folding, and exclusions work over HTTP.
+    def test_search_ranking_and_matching(self) -> None:
+        status, headers, data = self.get_json(b"/search?q=server")
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(headers.get("cache-control"), "public, max-age=60")
+        self.assertEqual(data["query"], "server")
+        self.assertEqual(data["total"], 4)
+        self.assertEqual(
+            [r["url"] for r in data["results"]],
+            ["/posts/c-server/", "/posts/heading/", "/posts/subhead/", "/posts/body-only/"],
+        )
+
+        # Multi-word AND with '+' and '%20'
+        for q in [b"/search?q=tiny+server", b"/search?q=tiny%20server"]:
+            _, _, multi = self.get_json(q)
+            self.assertEqual(multi["total"], 1)
+            self.assertEqual(multi["results"][0]["url"], "/posts/c-server/")
+
+        # Prefix matching
+        _, _, pref = self.get_json(b"/search?q=crypt")
+        self.assertEqual(pref["total"], 1)
+        self.assertEqual(pref["results"][0]["url"], "/posts/c-server/")
+
+        # Accent folding
+        _, _, acc = self.get_json(b"/search?q=caffe")
+        self.assertEqual(acc["total"], 1)
+        self.assertEqual(acc["results"][0]["url"], "/posts/c-server/")
+        self.assertIn("caff\u00e8", acc["results"][0]["snippet"])
+
+    # Testing whether empty queries, limit clamping, and >200-byte queries behave safely.
+    def test_search_empty_limit_and_clamping(self) -> None:
+        for path in [b"/search", b"/search?q="]:
+            status, _, data = self.get_json(path)
+            self.assertEqual(status, "HTTP/1.1 200 OK")
+            self.assertEqual(data["total"], 0)
+            self.assertEqual(data["results"], [])
+
+        _, _, limited = self.get_json(b"/search?q=server&limit=1")
+        self.assertEqual(limited["total"], 4)
+        self.assertEqual(len(limited["results"]), 1)
+
+        _, _, high_limit = self.get_json(b"/search?q=server&limit=999")
+        self.assertEqual(len(high_limit["results"]), 4)
+
+        _, _, bad_limit = self.get_json(b"/search?q=server&limit=abc")
+        self.assertEqual(len(bad_limit["results"]), 4)
+
+        long_q = b"server+" + (b"x" * 250)
+        status, _, clamped = self.get_json(b"/search?q=" + long_q)
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(len(clamped["query"].encode("utf-8")), 200)
+
+    # Testing whether invalid escapes/methods are rejected and special characters/invalid UTF-8 serialize to valid JSON.
+    def test_search_bad_requests_and_escaping(self) -> None:
+        for bad_path in [b"/search?q=%00", b"/search?q=%ZZ", b"/search?q=ok&limit=%2"]:
+            status, _, _ = parse_response(
+                self.send_raw(b"GET " + bad_path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+        status_post, _, _ = parse_response(
+            self.send_raw(b"POST /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status_post, "HTTP/1.1 405 Method Not Allowed")
+
+        status_esc, _, data_esc = self.get_json(b"/search?q=%22quoted%22%5C%FF")
+        self.assertEqual(status_esc, "HTTP/1.1 200 OK")
+        self.assertEqual(data_esc["query"], '"quoted"\\\ufffd')
+        self.assertEqual(data_esc["total"], 0)
+
+    # Testing whether HEAD /search returns matching headers/Content-Length with an empty body.
+    def test_search_head_and_headers(self) -> None:
+        _, get_headers, get_body = (
+            lambda r: (r[0], r[1], r[2])
+        )(parse_response(self.send_raw(b"GET /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")))
+        status, headers, body = parse_response(
+            self.send_raw(b"HEAD /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(headers.get("cache-control"), "public, max-age=60")
+        self.assertEqual(headers.get("content-length"), str(len(get_body)))
+        self.assertEqual(headers.get("x-frame-options"), "DENY")
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(headers.get("content-length"), get_headers.get("content-length"))
+
+    # Testing whether -A Basic Auth protects /search and forces Cache-Control: private, no-store.
+    def test_search_with_basic_auth(self) -> None:
+        htpasswd = os.path.join(self.tmpdir.name, "search_htpasswd")
+        subprocess.run(
+            [BZOT_BIN, "-P", "reader", "-A", htpasswd],
+            input="reader-pw\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        port = find_free_port()
+        proc = subprocess.Popen(
+            [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", self.docroot, "-S", "-A", htpasswd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((HOST, port), timeout=0.2):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+
+            status_401, hdrs_401, _ = parse_response(
+                self.send_raw(b"GET /search?q=server HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+            )
+            self.assertEqual(status_401, "HTTP/1.1 401 Unauthorized")
+            self.assertEqual(hdrs_401.get("cache-control"), "private, no-store")
+
+            token = base64.b64encode(b"reader:reader-pw").decode("ascii")
+            auth_hdr = f"Authorization: Basic {token}\r\n".encode("ascii")
+            status_200, hdrs_200, data_200 = self.get_json(
+                b"/search?q=server", extra_headers=auth_hdr, port=port
+            )
+            self.assertEqual(status_200, "HTTP/1.1 200 OK")
+            self.assertEqual(hdrs_200.get("cache-control"), "private, no-store")
+            self.assertEqual(data_200["total"], 4)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":
