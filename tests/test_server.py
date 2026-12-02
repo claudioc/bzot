@@ -155,7 +155,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.5.1")
+        self.assertEqual(headers["server"], "bzot/0.6.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -444,7 +444,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.5.1 (+tls)" if bzot_has_tls() else "bzot 0.5.1"
+        expected = "bzot 0.6.0 (+tls)" if bzot_has_tls() else "bzot 0.6.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -625,7 +625,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.5.1")
+        self.assertEqual(headers["server"], "bzot/0.6.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -909,7 +909,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.5.1")
+                self.assertEqual(headers.get("server"), "bzot/0.6.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertIn("date", headers)
@@ -1125,6 +1125,14 @@ class BzotSearchIntegrationTest(unittest.TestCase):
                 self.send_raw(b"GET /search?q=blog HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
             )
             self.assertEqual(status, "HTTP/1.1 404 Not Found")
+
+            # SIGHUP without -S must be safely ignored without terminating the server
+            proc.send_signal(signal.SIGHUP)
+            time.sleep(0.15)
+            status_root, _, _ = parse_response(
+                self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+            )
+            self.assertEqual(status_root, "HTTP/1.1 200 OK")
         finally:
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=3)
@@ -1330,6 +1338,91 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         )
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("-I", conflict.stderr)
+
+    # Testing whether SIGHUP rebuilds the search index live and keeps the old index if rebuild fails.
+    def test_search_sighup_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "site")
+            aside = os.path.join(tmp, "site.aside")
+            os.makedirs(root)
+
+            with open(os.path.join(root, "index.html"), "wb") as f:
+                f.write(b"<html><head><title>Home</title></head><body><p>InitialAlpha</p></body></html>")
+            with open(os.path.join(root, "old.html"), "wb") as f:
+                f.write(b"<html><head><title>Old</title></head><body><p>RemovedBeta</p></body></html>")
+
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", root, "-S"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection((HOST, port), timeout=0.2):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+
+                _, _, d1 = self.get_json(b"/search?q=initialalpha", port=port)
+                self.assertEqual(d1["total"], 1)
+                _, _, d2 = self.get_json(b"/search?q=removedbeta", port=port)
+                self.assertEqual(d2["total"], 1)
+                _, _, d3 = self.get_json(b"/search?q=freshlydeployed", port=port)
+                self.assertEqual(d3["total"], 0)
+
+                os.makedirs(os.path.join(root, "posts", "new-post"))
+                with open(os.path.join(root, "posts", "new-post", "index.html"), "wb") as f:
+                    f.write(
+                        b"<html><head><title>New Post</title></head>"
+                        b"<body><p>FreshlyDeployed content</p></body></html>"
+                    )
+                with open(os.path.join(root, "index.html"), "wb") as f:
+                    f.write(
+                        b"<html><head><title>Home</title></head>"
+                        b"<body><p>UpdatedGamma content</p></body></html>"
+                    )
+                os.unlink(os.path.join(root, "old.html"))
+
+                proc.send_signal(signal.SIGHUP)
+                reload_deadline = time.monotonic() + 2.0
+                reloaded = False
+                while time.monotonic() < reload_deadline:
+                    _, _, check_new = self.get_json(b"/search?q=freshlydeployed", port=port)
+                    if check_new["total"] == 1:
+                        self.assertEqual(check_new["results"][0]["url"], "/posts/new-post/")
+                        reloaded = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(reloaded, "Timed out waiting for SIGHUP index reload")
+
+                _, _, check_upd = self.get_json(b"/search?q=updatedgamma", port=port)
+                self.assertEqual(check_upd["total"], 1)
+                self.assertEqual(check_upd["results"][0]["url"], "/")
+
+                _, _, check_old = self.get_json(b"/search?q=removedbeta", port=port)
+                self.assertEqual(check_old["total"], 0)
+
+                # Simulate inaccessible docroot during SIGHUP: server must keep the previous index
+                os.rename(root, aside)
+                try:
+                    proc.send_signal(signal.SIGHUP)
+                    time.sleep(0.35)
+                    _, _, preserved = self.get_json(b"/search?q=freshlydeployed", port=port)
+                    self.assertEqual(preserved["total"], 1)
+                finally:
+                    if os.path.exists(aside) and not os.path.exists(root):
+                        os.rename(aside, root)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("Search index reloaded:", out)
+            self.assertIn("keeping previous index", err)
 
 
 if __name__ == "__main__":

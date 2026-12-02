@@ -1,17 +1,14 @@
-# BZOT
+# BZOT – a http server that can search
 
-This is apparently something similar to an HTTP server. A server which speaks HTTP. You send it HTTP requests, and it returns HTTP responses.
+A small, hardened HTTP/HTTPS static web server written in C, built for serving personal sites and static blogs without dragging a framework or a megabyte of dependencies onto a VPS.
 
-## Seriously?
+It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, and an opt-in in-memory full-text search engine with `SIGHUP` hot-reload.
 
-I was once very good at C and I miss those years. What should I do, then? But write some random C, obviously.
+## Why?
 
-But what can I do? A network server, of course. And why HTTP? Well, because…
+`bzot` started in 2018 as an excuse to write C again and see how far a scratch-built network server could go. HTTP is an ideal playground for that: easy to start, endlessly deep once you deal with real edge cases, and trivial to test against real browsers and proxies.
 
-- It's pretty straightforward (you know how it's supposed to work and how to _start_ testing its features)
-- There are plenty of clients to test it, and it's easy to benchmark
-- Can be quite complicated, addressing all those weird edge cases right?
-- It's an incremental effort (start from HTTP, add HTTPS…)
+Over time it grew past the toy phase into something actually worth running in production: small enough to read in an afternoon, strict about security defaults, and focused on doing a few things well.
 
 ## Build and Run
 
@@ -64,7 +61,7 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.5.1`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.6.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -202,6 +199,18 @@ Query: "server" (2 total matches, showing 2):
      ...a minimal zero-dependency HTTP server written in C...
 ```
 
+### Hot-Reloading the Index (`SIGHUP`)
+
+When running with `-S`, you can rebuild the in-memory search index after deploying new or updated HTML files without restarting `bzot` or dropping connections:
+
+```sh
+# Send SIGHUP directly or reload via systemd
+kill -HUP $(pidof bzot)
+sudo systemctl reload bzot
+```
+
+`SIGHUP` sets an async-signal-safe flag in the parent process, which rebuilds the index between `poll()`/`accept()` cycles and swaps it atomically for subsequent forked workers. If the rebuild fails (for example, if the document root is temporarily inaccessible), `bzot` logs an error to `stderr` and keeps serving the previous index. When `-S` is not enabled, `SIGHUP` is safely ignored.
+
 ### Algorithm and Design Approach
 
 1. **Copy-on-Write In-Memory Inverted Index**:
@@ -266,6 +275,7 @@ Type=simple
 User=www-data
 Group=www-data
 ExecStart=/usr/local/bin/bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -283,6 +293,8 @@ sudo systemctl enable --now bzot
 sudo systemctl status bzot
 journalctl -u bzot -f
 ```
+
+Add `-S` to `ExecStart` to enable `/search`, and run `sudo systemctl reload bzot` after deploying new pages to trigger a zero-downtime `SIGHUP` search index rebuild.
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
@@ -311,4 +323,4 @@ Also[segmentation fault]
 - [x] Parse HTTP/1.1 requests and serve static files
 - [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide
 - [x] HTTP Basic Authentication (`htpasswd` bcrypt compatibility and `bzot -P` hash generator)
-- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint and `-I`/`-q` CLI inspector)
+- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint, `-I`/`-q` CLI inspector, and `SIGHUP` hot-reload)

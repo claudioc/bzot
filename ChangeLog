@@ -2,6 +2,23 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.6.0 - 2026-12-02
+
+### Features
+- **Built-in Full-Text Search Engine (`lib/search.h`, `lib/search.c`, `-S`)**: Zero-dependency, Copy-on-Write in-memory inverted index built at startup before `fork()` and exposed at opt-in `GET`/`HEAD /search?q=...&limit=...` (`404` when `-S` is omitted), returning JSON results with `url`, `title`, plain-text ~160-byte `snippet`, and `score`.
+- **HTML Extraction & Malformed-Markup Recovery**: Single-pass extractor indexing `<title>`, `<h1>`, `<h2>`, and `<body>`, decoding named/numeric HTML entities, honoring `<meta name="robots" content="noindex">`, skipping comments/`<script>`/`<style>`/`<noscript>`/`<svg>`/`<template>`/`<textarea>` and `<nav>`/`<footer>` site chrome, and recovering cleanly from omitted closing tags (`</title>`, `</head>`, `</h1>`, `</h2>`, `</nav>`, `</footer>`) and bare `<` characters.
+- **Ranking & Normalization**: ASCII lowercasing + Latin-1 accent folding (`[2..64]` char tokens), lexicographically sorted term lookup with multi-word AND matching, prefix expansion for `>= 3`-char terms (`1.25x` exact bonus, capped at `128` expansions; 2-char exact only), and additive field-boosted Okapi BM25 (`k1=1.2, b=0.4`, max-per-query-term scoring across expansions).
+- **CLI Dry-Run Inspection (`-I`, `-q`)**: Inspect docroot indexing stats (documents, distinct terms, postings, text bytes, estimated index RAM, skipped counts, build duration) and run one-shot test queries without opening a socket.
+- **Zero-Downtime Hot-Reload (`SIGHUP`)**: Async-signal-safe `SIGHUP` handler rebuilds the search index in the parent `poll()` loop and swaps it for new workers while preserving the previous index if reload fails (documented with `systemd` `ExecReload`).
+
+### Security & Hardening
+- Enforce docroot crawl safety (`lstat`, `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, skip symlinks/dotfiles/root `404.html`), deterministic sorted selection before resource caps (`4096` docs, `2 MiB` per file, `64 MiB` total text budget, depth `32`, `65536` discovered files), query caps (`200` UTF-8 bytes, `8` terms, `limit` `1..50`), and percent-encoded URLs.
+- Integrate `/search` behind `-A` Basic Auth (`401` before query parsing, `Cache-Control: private, no-store` with auth vs `public, max-age=60` without), strict JSON escaping with invalid UTF-8 replacement (`U+FFFD`), and startup warnings when `-S` shadows `<docroot>/search` or hits resource caps.
+
+### Tests & Documentation
+- Add C unit tests in `tests/test_unit.c` (HTML extraction, broken-HTML recovery, normalization, ranking, prefix/RAM/URL hardening, `http_query_param()`, `http_send_search_json()`, `search_get_stats()`) verified under `make asan`, plus end-to-end HTTP, Basic Auth, `-I`/`-q`, and `SIGHUP` hot-reload tests in `tests/test_server.py`.
+- Document CLI `-S`, `-I`, `-q`, `SIGHUP` / `systemd` `ExecReload`, and the search algorithm/design approach in a dedicated `README.md` section.
+
 ## 0.5.1 - 2026-12-01
 
 ### Security

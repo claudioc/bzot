@@ -95,6 +95,7 @@
 #define USE_MULTIPROCESS true
 
 static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t reload_index = 0;
 #if USE_MULTIPROCESS
 static volatile sig_atomic_t active_workers = 0;
 #endif
@@ -102,6 +103,11 @@ static volatile sig_atomic_t active_workers = 0;
 static void handle_shutdown(int sig) {
   (void)sig;
   running = 0;
+}
+
+static void handle_reload(int sig) {
+  (void)sig;
+  reload_index = 1;
 }
 
 #if USE_MULTIPROCESS
@@ -135,13 +141,18 @@ static void handle_deadline(int sig) {
   _exit(0);
 }
 
-/* Installs the per-worker SIGALRM deadline handler (called in the child after fork). */
+/* Installs the per-worker SIGALRM deadline handler and ignores SIGHUP after fork. */
 static void setup_worker_deadline(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = handle_deadline;
   sigemptyset(&sa.sa_mask);
   sigaction(SIGALRM, &sa, NULL);
+
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGHUP, &sa, NULL);
 }
 #endif
 
@@ -156,8 +167,9 @@ static void set_deadline(unsigned int seconds) {
 
 /*
  * Installs signal handlers once at startup: ignores SIGPIPE, catches
- * SIGINT/SIGTERM for graceful shutdown (without SA_RESTART so accept() wakes
- * up), and reaps child workers on SIGCHLD when multiprocessing is enabled.
+ * SIGINT/SIGTERM for graceful shutdown and SIGHUP for search index reload
+ * (without SA_RESTART so poll()/accept() wake up promptly), and reaps child
+ * workers on SIGCHLD when multiprocessing is enabled.
  */
 static bool setup_signals(void) {
   struct sigaction sa;
@@ -175,6 +187,14 @@ static bool setup_signals(void) {
   sa.sa_handler = handle_shutdown;
   sigemptyset(&sa.sa_mask);
   if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1) {
+    return false;
+  }
+
+  // Search index hot-reload on SIGHUP (ignored cleanly when -S is off)
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handle_reload;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGHUP, &sa, NULL) == -1) {
     return false;
   }
 
@@ -946,6 +966,28 @@ int main(int argc, char **argv) {
   time_t last_accept_error_log = 0;
 
   while (running) {
+    if (reload_index) {
+      reload_index = 0;
+      if (cfg.enable_search) {
+        search_index_t *next_idx = search_build_index(docroot_real);
+        if (next_idx != NULL) {
+          search_free(search_idx);
+          search_idx = next_idx;
+          search_stats_t st;
+          search_get_stats(search_idx, &st);
+          printf("Search index reloaded: %zu docs, %zu terms (%.2f ms)\n",
+                 st.doc_count,
+                 st.term_count,
+                 st.build_ms);
+          fflush(stdout);
+        } else {
+          fprintf(stderr,
+                  "Failed to reload search index for '%s'; keeping previous index\n",
+                  docroot_real);
+        }
+      }
+    }
+
     /*
      * Poll with a short timeout before accept() so a SIGTERM arriving between
      * the while(running) check and accept() cannot leave the server blocked.

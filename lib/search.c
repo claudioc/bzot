@@ -912,7 +912,7 @@ static bool scan_dir(const char *docroot_real,
 
   DIR *dp = opendir(dir_path);
   if (dp == NULL) {
-    return true;
+    return (depth == 0) ? false : true;
   }
 
   struct dirent *ent;

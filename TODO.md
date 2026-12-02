@@ -61,7 +61,7 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [ ] HTTP Range requests (`206 Partial Content`): advertise `Accept-Ranges: bytes` and support single-range `Range: bytes=start-end` using `lseek`/`fseeko` + `Content-Range` (plus `416 Range Not Satisfiable`) for audio/video scrubbing (Safari/mobile) and resumable downloads
 - [ ] Pre-compressed static assets (`.br` / `.gz` on disk, zero dependencies): when `Accept-Encoding` includes `br` or `gzip` and `<file>.br` or `<file>.gz` exists on disk, serve the pre-compressed file directly with `Content-Encoding` and `Vary: Accept-Encoding` while keeping the original `Content-Type`
 
-## Phase 6: Search Engine
+## Phase 6: Search Engine (done)
 
 ### Phase 6.1: Offline Search Engine (`lib/search`)
 - [x] Lightweight single-pass HTML extractor (`<title>`, `<h1>`, `<h2>`, `<body>`, entity decoding, `<meta name="robots" content="noindex">` opt-out, skipping comments/`<script>`/`<style>`/`<noscript>`/`<svg>`, and malformed-HTML recovery for unclosed tags/bare `<`)
@@ -76,9 +76,9 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [x] Python integration tests (`TLS=1` and `TLS=0`)
 
 ### Phase 6.3: `SIGHUP` Hot-Reload, Docs & Release (`0.6.0`)
-- [ ] Async-signal-safe `SIGHUP` hot index reload in parent `poll()` loop (keeping previous index if rebuild fails) and `systemd` `ExecReload`
-- [ ] `SIGHUP` hot-reload integration test
-- [ ] Update `README.md` (including CLI `-S`, `-I`, `-q`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, unlinked-page privacy/`noindex`, `/search` shadowing, `<nav>`/`<footer>` exclusion, Latin-1 accent scope, 2-char minimum / 3-char prefix rule, RAM/expansion caps, and malformed-HTML recovery including unbalanced quotes), `ChangeLog`, and bump version to `0.6.0`
+- [x] Async-signal-safe `SIGHUP` hot index reload in parent `poll()` loop (keeping previous index if rebuild fails) and `systemd` `ExecReload`
+- [x] `SIGHUP` hot-reload integration test
+- [x] Update `README.md` (including CLI `-S`, `-I`, `-q`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, unlinked-page privacy/`noindex`, `/search` shadowing, `<nav>`/`<footer>` exclusion, Latin-1 accent scope, 2-char minimum / 3-char prefix rule, RAM/expansion caps, and malformed-HTML recovery including unbalanced quotes), `ChangeLog`, and bump version to `0.6.0`
 
 ## Future Ideas (maybe)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)
