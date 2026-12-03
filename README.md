@@ -20,6 +20,7 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
   - [Request Precedence, Caching, Hiding & Reload](#request-precedence-caching-hiding--reload)
 - [Running Tests](#running-tests)
 - [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
+- [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
 - [Goals](#goals)
 - [Status](#status)
 
@@ -391,6 +392,33 @@ Add `-S` to `ExecStart` to enable `/search` and/or `-r /path/to/_redirects` to e
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
 On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners.
+
+## Limitations and Design Tradeoffs
+
+`bzot` keeps its codebase small and auditable by making deliberate scope tradeoffs. If you outgrow any of these, put Cloudflare or a reverse proxy (`nginx`, `caddy`) in front of `bzot` or switch to one directly.
+
+- **Process model (`fork()` per connection, `MAX_WORKERS = 64`)**:
+  Each accepted connection forks a child process, giving strict per-connection isolation and zero-lock Copy-on-Write sharing for `-S` and `-r`, at the cost of `fork()` overhead (~1,600 to 2,200 req/s in local HTTP benchmarks) and a hard cap of `64` concurrent workers (`503 Service Unavailable` over HTTP when full; closed before handshake over TLS). It is not meant for thousands of concurrent idle/slow connections or WebSockets.
+- **HTTP protocol & networking**:
+  - Speaks HTTP/1.1 with `Connection: close` only (no HTTP Keep-Alive, HTTP/2, or HTTP/3).
+  - Listens on IPv4 only (`AF_INET`); no IPv6 listener yet.
+  - Supports `GET` and `HEAD` static serving only (`405` otherwise); no virtual hosting / SNI, CGI/FastCGI, or dynamic upstreams.
+  - No byte-range requests (`206 Partial Content`), weak `ETag` (`If-None-Match`), or `gzip`/`br` response compression yet (conditional caching uses `Last-Modified` / `If-Modified-Since`).
+  - Security headers (`X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`) are always sent and cannot be toggled off, so served pages cannot be framed.
+  - Fixed request limits: `8 KiB` max request headers (`431`), `2048`-byte max path/query, `10 s` handshake+header deadline, and `300 s` response deadline.
+- **TLS & Basic Auth**:
+  - TLS certificates (`-c`/`-k`/`-a`) and Basic Auth files (`-A`) are loaded once before dropping privileges (`-u`) so they can remain `chmod 600` owned by `root`; rotating certs or passwords requires a restart rather than `SIGHUP`.
+  - Basic Auth (`-A`) is site-wide (no per-path rules), supports bcrypt only (`$2a$`/`$2b$`/`$2y$`, cost `4..14`, max `72`-byte passwords), and runs bcrypt on every request (intentionally CPU-bound).
+- **Search engine (`-S`)**:
+  - ASCII + Latin-1 accent folding only: no stemming, fuzzy/typo tolerance, quoted phrase matching, or non-Latin/CJK word segmentation; single-character tokens are skipped and prefix expansion starts at `3` characters.
+  - Snapshot index built at startup and updated only on `SIGHUP` (regular `.html` files only; symlinks skipped; unlinked `.html` files under `<docroot>` remain searchable unless excluded with `<meta name="robots" content="noindex">`).
+  - Resource caps: `4096` documents (`65536` discovered files), `2 MiB` per `.html` file, `64 MiB` extracted text, depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`.
+- **Redirects (`-r`)**:
+  - Static `301`/`302`/`307`/`308` redirects and `410 Gone` only: no `200` internal rewrites, regular expressions, named `:param` placeholders (strict trailing `/*` and single `:splat` only), or host/header conditions.
+  - Evaluated linearly in file order (first match wins), capped at `4096` rules, `1 MiB` file size, `4096`-byte lines, and `8192`-byte expanded `Location`; `-r` must point to a regular file (`O_NOFOLLOW`, symlinks rejected).
+- **Operations & portability**:
+  - Foreground logging to `stdout`/`stderr` only (no built-in log rotation, JSON access logs, or `X-Forwarded-For` parsing; rely on `systemd`/`journald`).
+  - Targets POSIX / Unix-like operating systems (Linux and macOS).
 
 ## Goals
 
