@@ -1,17 +1,27 @@
 # BZOT - Built with Zero Overhead & Tracking
 
+```text
+    ____   _____   ____   ______
+   / __ ) /__  /  / __ \ /_  __/
+  / __  |  /  /  / / / /  / /
+ / /_/ /  /  /_ / /_/ /  / /
+/_____/  /____/ \____/  /_/
+
+Built with Zero Overhead & Tracking
+```
+
 A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or a megabyte of dependencies onto a VPS.
 
 It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, `_redirects` / `410 Gone` rules (`-r`), and an opt-in in-memory full-text search engine (`-S`), both hot-reloadable with `SIGHUP`.
 
 ## Contents
 
-- [BZOT - Built with Zero Overhead & Tracking](#bzot---built-with-zero-overhead--tracking)
+- [BZOT - Built with Zero Overhead \& Tracking](#bzot---built-with-zero-overhead--tracking)
   - [Contents](#contents)
   - [Why?](#why)
   - [Build and Run](#build-and-run)
     - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
-      - [Virtual Hosts & SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
+      - [Virtual Hosts \& SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
     - [Basic Authentication](#basic-authentication)
     - [Static Serving Behavior](#static-serving-behavior)
   - [Full-Text Search Engine](#full-text-search-engine)
