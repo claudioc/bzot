@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/redirects.h: Offline _redirects file parser, rule validator, and
  *                  first-match-wins URL redirect / 410 Gone matcher.
  *

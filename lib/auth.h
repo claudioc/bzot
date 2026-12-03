@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/auth.h: HTTP Basic Authentication (RFC 7617) htpasswd credential store,
  *             strict Base64 decoder, realm/username validation, and upsert API.
  *

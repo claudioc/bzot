@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/search.c: Single-pass HTML text extractor, recursive docroot crawler,
  *               Latin accent-folding tokenizer, inverted index, and BM25 ranker.
  *

@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/auth.c: HTTP Basic Authentication htpasswd parser/writer, strict Base64
  *             decoder, and constant-time credential verification.
  *

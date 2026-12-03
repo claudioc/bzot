@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/net.h: Low-level POSIX socket option, timeout, and connection I/O helpers.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

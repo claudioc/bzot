@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * tests/test_unit.c: C unit tests for lib/net and lib/http helpers.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/http.c: HTTP/1.1 request parser, URL decoder, MIME map, docroot path
  *             confinement, and chunked static file / error response writers.
  *

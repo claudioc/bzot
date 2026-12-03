@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * main.c: Entry point, CLI option parsing, signal setup, privilege dropping,
  *         and TCP/TLS accept/fork loop.
  *

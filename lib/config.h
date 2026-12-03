@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/config.h: Runtime configuration struct, compile-time defaults, and
  *               strict INI configuration file parser ([server] section).
  *

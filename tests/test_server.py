@@ -1,4 +1,4 @@
-# Bzot - The useless HTTP server
+# Bzot - The HTTP Server that searches
 # tests/test_server.py: End-to-end TCP/HTTP integration tests for the bzot binary.
 #
 # Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

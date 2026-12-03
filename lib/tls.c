@@ -1,5 +1,5 @@
 /**
- * Bzot - The useless HTTP server
+ * Bzot - The HTTP Server that searches
  * lib/tls.c: OpenSSL-backed TLS implementation encapsulated behind lib/tls.h.
  *            When compiled without BZOT_USE_TLS (make TLS=0), compiles no-op
  *            stubs with zero OpenSSL headers or library dependencies.
