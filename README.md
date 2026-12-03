@@ -11,6 +11,7 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
   - [Why?](#why)
   - [Build and Run](#build-and-run)
     - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
+      - [Virtual Hosts & SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
     - [Basic Authentication](#basic-authentication)
     - [Static Serving Behavior](#static-serving-behavior)
   - [Full-Text Search Engine](#full-text-search-engine)
@@ -82,11 +83,11 @@ mkcert -cert-file /tmp/bzot-cert.pem -key-file /tmp/bzot-key.pem localhost 127.0
 
 CLI options:
 
-- `-f <file>`: Load `[server]` settings from an INI configuration file (CLI flags override file values)
+- `-f <file>`: Load `[server]` and optional `[site]` settings from an INI configuration file
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.10.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/1.0.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -97,7 +98,7 @@ CLI options:
 - `-S`: Enable the built-in in-memory full-text search endpoint (`/search`)
 - `-r <file>`: Load URL redirect and `410 Gone` rules from `<file>`
 - `-I`: Dry-run inspection for `-f <conf>`, `-d <docroot>`, and/or `-r <file>`, showing full resolved paths, checking accessibility, printing stats, and exiting without binding a socket
-- `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, or a URL path with optional `?query` for `-r`; requires `-I` and cannot be combined with both `-S` and `-r`)
+- `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, a URL path with optional `?query` for `-r`, or a full `http(s)://host/path?query` URL when `[site]` virtual hosts are defined; requires `-I`)
 - `-Z`: Disable serving pre-compressed `.br` / `.gz` static files
 - `-L <mode>`: Access log mode: `anon` (default, `/24` IPv4 mask), `errors` (`4xx`/`5xx` only, `/24` mask), `none` (disable access logs), or `full` (raw peer IP)
 - `-v`: Print version and exit
@@ -135,6 +136,46 @@ Syntax, paths, and precedence rules:
 - **CLI overrides**: Any CLI option overrides its matching `bzot.conf` key regardless of flag order (`-S` overrides `search = false` -> `true`; `-Z` overrides `precompressed = true` -> `false`). Cross-field checks (`tls_cert`+`tls_key`, `tls_client_ca`, `auth_realm`) run after merging `bzot.conf` with CLI flags.
 - **`-P` and `-I` interaction**: `-f` cannot be combined with `-P` (`bzot -P` only accepts `-A`). Run `./bzot -f /etc/bzot/bzot.conf -I` (optionally with `-t <input>`) to validate `bzot.conf` offline, print every resolved absolute path, verify every configured file is readable, and inspect the search index or `_redirects` rules.
 - **Security & reload**: Opened via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks rejected, `64 KiB` max size) before privilege drop (`-u`), hidden over HTTP (`404` for root `/bzot.conf` and the canonical `-f` path), and not reloaded on `SIGHUP` (though `SIGHUP` still reloads `search` and `redirects` configured by it).
+
+#### Virtual Hosts & SNI (`[site <host>]`)
+
+To serve multiple domains (or redirect one domain to another) from a single `bzot` process, add one or more `[site <host> ...]` sections after `[server]`:
+
+```ini
+[server]
+bind      = 0.0.0.0
+port      = 443
+user      = www-data
+tls_cert  = /etc/bzot/wildcard.pem
+tls_key   = /etc/bzot/wildcard.key
+log       = anon
+
+[site cica.li www.cica.li]
+redirect        = https://claudio.cica.li
+redirect_status = 301
+
+[site claudio.cica.li]
+docroot   = /var/www/claudio
+search    = true
+redirects = /var/www/claudio/_redirects
+
+[site notes.example.com]
+docroot       = /var/www/notes
+auth_file     = /etc/bzot/notes.htpasswd
+auth_realm    = "Private Notes"
+tls_cert      = certs/notes.pem
+tls_key       = certs/notes.key
+tls_client_ca = certs/cf-origin-pull-ca.pem
+```
+
+Virtual host rules:
+
+- **Exact hosts & aliases (no wildcards)**: Each `[site ...]` lists 1 to 8 space-separated exact hostnames (lowercased; duplicate hosts across sites and wildcards like `*` are rejected). Requests match normalized `Host` (case-insensitive, `:port` stripped).
+- **Strict `[server]` and CLI separation**: Whenever at least one `[site]` section is defined, site-scoped settings (`docroot`, `search`, `redirects`, `auth_file`, `auth_realm`, `precompressed`) are forbidden inside `[server]`, and site-scoped CLI flags (`-d`, `-S`, `-r`, `-A`, `-R`, `-Z`) are rejected. `[server]` retains global runtime settings (`bind`, `port`, `user`, `server`, `log`) plus optional shared `tls_cert` / `tls_key` / `tls_client_ca`.
+- **Fail-closed alien hosts (`421`)**: Defining `[site]` sections enables an explicit allowlist: unmatched `Host:` headers and HTTP/1.0 requests without `Host:` return `421 Misdirected Request`.
+- **Domain-level redirects**: A `[site]` can set `redirect = http(s)://...` (and optional `redirect_status` `301`, `302`, `307`, or `308`, default `301`) instead of `docroot`, forwarding the request path and query string directly (`https://target/path?query`).
+- **TLS & SNI**: Every `[site]` inherits `[server]` `tls_cert`/`tls_key`/`tls_client_ca` unless it overrides them, and all sites must either use HTTPS or HTTP together (no mixed HTTP/HTTPS). When TLS is enabled in virtual-host mode, OpenSSL selects the certificate and optional client CA (`mTLS`) from TLS SNI, aborts unknown or missing SNI names, and rejects any mismatch between TLS SNI and the HTTP `Host:` header with `421 Misdirected Request`.
+- **`SIGHUP` & dry-run `-I -t`**: `SIGHUP` reloads `search` indexes and `_redirects` rules independently for each static site. Run `./bzot -f bzot.conf -I -t https://claudio.cica.li/search?q=bzot` to validate all sites and test live routing offline.
 
 ### Basic Authentication
 
@@ -370,10 +411,12 @@ Rules are validated strictly at startup and on `SIGHUP` (fail-fast: malformed fi
 
 ### Access Logs (`-L`)
 
-By design, `bzot` never logs `User-Agent`, `Referer`, cookies, `Authorization` headers, or URL query strings (so visitor `/search?q=...` terms are never written to disk). Each logged line contains only UTC timestamp, client IP field (zeroed by default), HTTP status, method, and decoded path:
+By design, `bzot` never logs `User-Agent`, `Referer`, cookies, `Authorization` headers, or URL query strings (so visitor `/search?q=...` terms are never written to disk). Each logged line contains only UTC timestamp, client IP field (zeroed by default), matched virtual host when `[site]` blocks are configured, HTTP status, method, and decoded path:
 
 ```text
 2026-12-03T17:30:00Z 203.0.113.0 200 GET /posts/hello/
+# In virtual-host mode:
+2026-12-03T17:30:00Z 203.0.113.0 claudio.cica.li 200 GET /posts/hello/
 ```
 
 Choose how client IPs and events are logged with `-L <mode>`:

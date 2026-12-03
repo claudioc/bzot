@@ -55,9 +55,9 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 ### Phase 4.1: Configuration File (`bzot.conf` `[server]` + CLI Overrides) (done)
 - [x] Opt-in `-f <file>` strict INI parser (`lib/config.h`, `lib/config.c`) covering all 14 `[server]` keys, literal `"..."` quoting, `O_NOFOLLOW` / `64 KiB` limits, relative path resolution against config dir, order-independent CLI overrides, `-I` resolved path inspection, and `404` HTTP hiding of `/bzot.conf` and canonical `-f` file
 
-### Phase 4.2: Virtual Hosts & SNI
-- [ ] Extend `bzot.conf` with multiple virtual host `[site <host>]` blocks (`Host:` routing, per-site `docroot`/`search`/`redirects`/`auth`, domain-level redirects e.g. `cica.li` -> `claudio.cica.li`, and path-prefix rules)
-- [ ] Optional SNI support in `lib/tls.c` (`SSL_CTX_set_tlsext_servername_callback`) if serving multiple unrelated domains with separate certificates
+### Phase 4.2: Virtual Hosts & SNI (done)
+- [x] Extend `bzot.conf` with multiple virtual host `[site <host>]` blocks (`Host:` routing, per-site `docroot`/`search`/`redirects`/`auth`, domain-level redirects e.g. `cica.li` -> `claudio.cica.li`, and path-prefix rules)
+- [x] Optional SNI support in `lib/tls.c` (`SSL_CTX_set_tlsext_servername_callback`) if serving multiple unrelated domains with separate certificates
 
 ### Other Phase 4 Items
 - [x] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header, `htpasswd` bcrypt compatibility, `bzot -P`)

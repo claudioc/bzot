@@ -2,6 +2,22 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 1.0.0 - 2026-12-03
+
+### Features
+- **Virtual Hosts (`[site <host> ...]` in `lib/config`, `main.c`)**: Added virtual host routing by normalized `Host:` (lowercased, `:port` stripped) supporting exact hostnames and space-separated host aliases (`[site example.com www.example.com]`), with independent per-site `docroot`, `search`, `redirects`, `auth_file`, `auth_realm`, `precompressed`, `tls_cert`, `tls_key`, and `tls_client_ca`, plus independent per-site `SIGHUP` reloads and `[host]` access log fields.
+- **Domain-Level Redirects (`redirect` / `redirect_status`)**: Redirect-only `[site]` blocks can specify `redirect = https://target.example` and optional `redirect_status` (`301`/`302`/`307`/`308`, default `301`) to redirect all incoming paths while preserving path and query via `http_build_domain_redirect()`.
+- **TLS SNI (`lib/tls.h`, `lib/tls.c`)**: Added `tls_init_sni()`, `tls_add_sni_host()`, and `tls_conn_servername()` backed by `SSL_CTX_set_tlsext_servername_callback`, deduplicating shared `SSL_CTX` instances, switching per-site client CA (`mTLS`) verification mode cleanly during handshake, and inheriting `[server]` TLS settings when omitted per site.
+- **Strict Separation & Dry-Run Testing (`-I`, `-t <url>`)**: When any `[site]` section is present, site-scoped keys in `[server]` and site-scoped CLI flags (`-d`, `-S`, `-r`, `-A`, `-R`, `-Z`) fail fast with explicit errors; `bzot -f <conf> -I` inspects every configured site and `-t http(s)://host/path?query` tests live routing precedence.
+
+### Security & Hardening
+- Rejects unknown or missing `Host:` values, unknown or missing TLS SNI server names, and SNI vs. `Host:` mismatches with `421 Misdirected Request` (or fatal TLS `unrecognized_name` alert) to prevent virtual host and per-site mTLS bypasses.
+- Rejects wildcard hostnames, mixed HTTP/HTTPS `[site]` definitions, duplicate hostnames across sites, and hides every configured site's `_redirects` file and the canonical `-f` config file across all sites.
+
+### Tests & Documentation
+- Added C unit tests (`config_normalize_host`, `http_is_valid_http_url`, `http_build_domain_redirect`, `[site]` parsing/aliases/redirects and validation failures) in `tests/test_unit.c`, plus `BzotVhostsIntegrationTest` (HTTP routing, per-site auth/search/redirects, domain redirects, `421` enforcement, access logs, `-I -t <url>`, `SIGHUP` multi-site reload, SNI multi-cert/per-site mTLS/mismatch rejection, and shared `[server]` TLS) in `tests/test_server.py`.
+- Documented Virtual Hosts, domain-level redirects, SNI, and vhost access log format in `README.md`, marked Phase 4.2 done in `TODO.md`, and promoted version to `1.0.0` (first stable release).
+
 ## 0.10.0 - 2026-12-03
 
 ### Features

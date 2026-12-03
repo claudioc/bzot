@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.10.0")
+        self.assertEqual(headers["server"], "bzot/1.0.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -447,7 +447,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.10.0 (+tls)" if bzot_has_tls() else "bzot 0.10.0"
+        expected = "bzot 1.0.0 (+tls)" if bzot_has_tls() else "bzot 1.0.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -628,7 +628,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.10.0")
+        self.assertEqual(headers["server"], "bzot/1.0.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -914,7 +914,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.10.0")
+                self.assertEqual(headers.get("server"), "bzot/1.0.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
@@ -2608,6 +2608,593 @@ class BzotConfigFileIntegrationTest(unittest.TestCase):
             self.assertEqual(ok_realm.returncode, 0, ok_realm.stderr)
             self.assertIn('Auth file         :', ok_realm.stdout)
             self.assertIn('(realm: "Members")', ok_realm.stdout)
+
+
+class BzotVhostsIntegrationTest(unittest.TestCase):
+    def wait_listen(self, port: int, proc: subprocess.Popen[str]) -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=1)
+                self.fail(f"bzot exited early ({proc.returncode}): {out}\n{err}")
+            try:
+                with socket.create_connection((HOST, port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.02)
+        self.fail(f"Server did not listen on {HOST}:{port}")
+
+    def wait_tls_listen(
+        self, port: int, proc: subprocess.Popen[str], server_hostname: str, ctx: ssl.SSLContext
+    ) -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=1)
+                self.fail(f"bzot TLS exited early ({proc.returncode}): {out}\n{err}")
+            try:
+                with socket.create_connection((HOST, port), timeout=0.3) as raw:
+                    with ctx.wrap_socket(raw, server_hostname=server_hostname):
+                        return
+            except (ConnectionRefusedError, TimeoutError):
+                time.sleep(0.02)
+            except ssl.SSLError:
+                return
+        self.fail(f"TLS server did not listen on {HOST}:{port}")
+
+    def send_raw(self, port: int, payload: bytes) -> bytes:
+        with socket.create_connection((HOST, port), timeout=3) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    def send_tls(
+        self,
+        port: int,
+        payload: bytes,
+        server_hostname: str | None,
+        ctx: ssl.SSLContext,
+    ) -> tuple[bytes, str | None]:
+        with socket.create_connection((HOST, port), timeout=3) as raw:
+            with ctx.wrap_socket(raw, server_hostname=server_hostname) as ssock:
+                der = ssock.getpeercert(binary_form=True)
+                pem = ssl.DER_cert_to_PEM_cert(der).strip() if der else None
+                ssock.sendall(payload)
+                return recv_all(ssock), pem
+
+    # Testing HTTP multi-site routing, per-site auth/search/redirects, domain redirect, 421, and access logs.
+    def test_vhosts_http_routing_redirects_auth_search_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            site_a = os.path.join(tmp_real, "site_a")
+            site_b = os.path.join(tmp_real, "site_b")
+            os.makedirs(site_a)
+            os.makedirs(site_b)
+
+            with open(os.path.join(site_a, "index.html"), "wb") as f:
+                f.write(b"<title>AlphaHome</title><p>alphaonly</p>\n")
+            with open(os.path.join(site_b, "index.html"), "wb") as f:
+                f.write(b"<title>BetaHome</title><p>betaonly</p>\n")
+
+            htpath = os.path.join(tmp_real, "site_a.htpasswd")
+            p_res = subprocess.run(
+                [BZOT_BIN, "-P", "alice", "-A", htpath],
+                input="secret12\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+
+            redir_a = os.path.join(tmp_real, "redir_a.txt")
+            with open(redir_a, "w", encoding="utf-8") as f:
+                f.write("/old /new 302\n")
+
+            redir_b_in_a = os.path.join(site_a, "secret_b_redirects.txt")
+            with open(redir_b_in_a, "w", encoding="utf-8") as f:
+                f.write("/b-old /b-new 301\n")
+
+            port = find_free_port()
+            conf_path = os.path.join(tmp_real, "bzot.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {port}\n"
+                    f"log = full\n"
+                    f"\n"
+                    f"[site Cica.LI WWW.Cica.LI]\n"
+                    f"redirect = https://site-a.test/\n"
+                    f"redirect_status = 301\n"
+                    f"\n"
+                    f"[site site-a.test]\n"
+                    f"docroot = site_a\n"
+                    f"search = true\n"
+                    f"redirects = redir_a.txt\n"
+                    f"auth_file = site_a.htpasswd\n"
+                    f'auth_realm = "Site A"\n'
+                    f"\n"
+                    f"[site site-b.test]\n"
+                    f"docroot = site_b\n"
+                    f"redirects = site_a/secret_b_redirects.txt\n"
+                )
+
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-f", conf_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+
+                # 1. Domain-level redirect (both primary host and alias), preserving path & query
+                st, hdrs, _ = parse_response(
+                    self.send_raw(
+                        port,
+                        f"GET /posts/a?x=1 HTTP/1.1\r\nHost: CICA.LI:{port}\r\n\r\n".encode(),
+                    )
+                )
+                self.assertEqual(st, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs.get("location"), "https://site-a.test/posts/a?x=1")
+
+                st_w, hdrs_w, _ = parse_response(
+                    self.send_raw(port, b"GET / HTTP/1.1\r\nHost: www.cica.li\r\n\r\n")
+                )
+                self.assertEqual(st_w, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs_w.get("location"), "https://site-a.test/")
+
+                # 2. Site A enforces Basic Auth, has search + redirects
+                st_unauth, hdrs_unauth, _ = parse_response(
+                    self.send_raw(port, b"GET / HTTP/1.1\r\nHost: site-a.test\r\n\r\n")
+                )
+                self.assertEqual(st_unauth, "HTTP/1.1 401 Unauthorized")
+                self.assertIn('Basic realm="Site A"', hdrs_unauth.get("www-authenticate", ""))
+
+                cred = base64.b64encode(b"alice:secret12").decode("ascii")
+                st_a, _, body_a = parse_response(
+                    self.send_raw(
+                        port,
+                        f"GET / HTTP/1.1\r\nHost: site-a.test\r\nAuthorization: Basic {cred}\r\n\r\n".encode(),
+                    )
+                )
+                self.assertEqual(st_a, "HTTP/1.1 200 OK")
+                self.assertIn(b"AlphaHome", body_a)
+
+                st_as, _, body_as = parse_response(
+                    self.send_raw(
+                        port,
+                        f"GET /search?q=alphaonly HTTP/1.1\r\nHost: site-a.test\r\nAuthorization: Basic {cred}\r\n\r\n".encode(),
+                    )
+                )
+                self.assertEqual(st_as, "HTTP/1.1 200 OK")
+                self.assertEqual(json.loads(body_as.decode("utf-8"))["total"], 1)
+
+                st_ar, hdrs_ar, _ = parse_response(
+                    self.send_raw(
+                        port,
+                        f"GET /old?k=2 HTTP/1.1\r\nHost: site-a.test\r\nAuthorization: Basic {cred}\r\n\r\n".encode(),
+                    )
+                )
+                self.assertEqual(st_ar, "HTTP/1.1 302 Found")
+                self.assertEqual(hdrs_ar.get("location"), "/new?k=2")
+
+                # Protected cross-site _redirects and -f bzot.conf return 404
+                st_hide, _, _ = parse_response(
+                    self.send_raw(
+                        port,
+                        f"GET /secret_b_redirects.txt HTTP/1.1\r\nHost: site-a.test\r\nAuthorization: Basic {cred}\r\n\r\n".encode(),
+                    )
+                )
+                self.assertEqual(st_hide, "HTTP/1.1 404 Not Found")
+
+                # 3. Site B is open (no auth), search disabled (/search -> 404), has own redirects
+                st_b, _, body_b = parse_response(
+                    self.send_raw(port, b"GET / HTTP/1.1\r\nHost: SITE-B.TEST\r\n\r\n")
+                )
+                self.assertEqual(st_b, "HTTP/1.1 200 OK")
+                self.assertIn(b"BetaHome", body_b)
+
+                st_bs, _, _ = parse_response(
+                    self.send_raw(port, b"GET /search?q=betaonly HTTP/1.1\r\nHost: site-b.test\r\n\r\n")
+                )
+                self.assertEqual(st_bs, "HTTP/1.1 404 Not Found")
+
+                st_br, hdrs_br, _ = parse_response(
+                    self.send_raw(port, b"GET /b-old HTTP/1.1\r\nHost: site-b.test\r\n\r\n")
+                )
+                self.assertEqual(st_br, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs_br.get("location"), "/b-new")
+
+                # 4. Unknown Host and HTTP/1.0 missing Host both return 421 Misdirected Request
+                st_421, _, _ = parse_response(
+                    self.send_raw(port, b"GET / HTTP/1.1\r\nHost: alien.example\r\n\r\n")
+                )
+                self.assertEqual(st_421, "HTTP/1.1 421 Misdirected Request")
+
+                st_10, _, _ = parse_response(self.send_raw(port, b"GET / HTTP/1.0\r\n\r\n"))
+                self.assertEqual(st_10, "HTTP/1.1 421 Misdirected Request")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn(" cica.li 301 GET /posts/a", out)
+            self.assertIn(" site-b.test 200 GET /", out)
+            self.assertIn(" alien.example 421 GET /", out)
+            self.assertIn(" - 421 GET /", out)
+
+    # Testing strict CLI/config rejection and offline -I / -I -t URL inspection for [site].
+    def test_vhosts_cli_validation_and_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            a_dir = os.path.join(tmp_real, "a")
+            os.makedirs(a_dir)
+            with open(os.path.join(a_dir, "index.html"), "wb") as f:
+                f.write(b"<title>A</title><p>vhostmatch</p>\n")
+            with open(os.path.join(tmp_real, "r_a.txt"), "w", encoding="utf-8") as f:
+                f.write("/from /to 302\n")
+
+            conf_path = os.path.join(tmp_real, "vhosts.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "[server]\n"
+                    "port = 8081\n"
+                    "\n"
+                    "[site go.test]\n"
+                    "redirect = https://a.test\n"
+                    "redirect_status = 307\n"
+                    "\n"
+                    "[site a.test]\n"
+                    "docroot = a\n"
+                    "search = true\n"
+                    "redirects = r_a.txt\n"
+                )
+
+            # Site-scoped CLI flags fail fast when [site] blocks exist
+            for flag_args in [
+                ["-d", a_dir],
+                ["-S"],
+                ["-r", os.path.join(tmp_real, "r_a.txt")],
+                ["-A", os.path.join(tmp_real, "htpasswd")],
+                ["-R", "Realm"],
+                ["-Z"],
+            ]:
+                bad = subprocess.run(
+                    [BZOT_BIN, "-f", conf_path, *flag_args, "-I"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                self.assertNotEqual(bad.returncode, 0, flag_args)
+                self.assertIn("[site]", bad.stderr)
+
+            # Site-scoped key in [server] with [site] fails fast
+            bad_server_conf = os.path.join(tmp_real, "bad_server.conf")
+            with open(bad_server_conf, "w", encoding="utf-8") as f:
+                f.write("[server]\ndocroot = a\n[site a.test]\ndocroot = a\n")
+            res_srv = subprocess.run(
+                [BZOT_BIN, "-f", bad_server_conf, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(res_srv.returncode, 0)
+            self.assertIn("[server]", res_srv.stderr)
+
+            # Mixed HTTP/HTTPS sites fail fast
+            cert_a = os.path.join(tmp_real, "a.pem")
+            key_a = os.path.join(tmp_real, "a.key")
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", key_a, "-out", cert_a, "-days", "1", "-subj", "/CN=a.test",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            mixed_conf = os.path.join(tmp_real, "mixed.conf")
+            with open(mixed_conf, "w", encoding="utf-8") as f:
+                f.write(
+                    "[server]\n"
+                    "[site a.test]\ndocroot = a\ntls_cert = a.pem\ntls_key = a.key\n"
+                    "[site go.test]\nredirect = https://a.test\n"
+                )
+            res_mix = subprocess.run(
+                [BZOT_BIN, "-f", mixed_conf, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(res_mix.returncode, 0)
+            self.assertIn("mix HTTP and HTTPS", res_mix.stderr)
+
+            # Valid -f -I and -I -t <url> inspect scenarios
+            ins1 = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I", "-t", "https://go.test/hello?a=1"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins1.returncode, 0, ins1.stderr)
+            self.assertIn("[site go.test]", ins1.stdout)
+            self.assertIn("[site a.test]", ins1.stdout)
+            self.assertIn("307 https://a.test/hello?a=1 (site redirect)", ins1.stdout)
+
+            ins2 = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I", "-t", "http://a.test/from?q=9"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins2.returncode, 0, ins2.stderr)
+            self.assertIn("302 /to?q=9 (line 1)", ins2.stdout)
+
+            ins3 = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I", "-t", "http://a.test/search?q=vhostmatch"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins3.returncode, 0, ins3.stderr)
+            self.assertIn('Query: "vhostmatch" (1 total matches', ins3.stdout)
+
+            ins4 = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I", "-t", "http://unknown.test/"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins4.returncode, 0, ins4.stderr)
+            self.assertIn("421 Misdirected Request", ins4.stdout)
+
+    # Testing SIGHUP hot-reloading search indexes and redirects across multiple [site] blocks.
+    def test_vhosts_sighup_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            a_dir = os.path.join(tmp_real, "a")
+            b_dir = os.path.join(tmp_real, "b")
+            os.makedirs(a_dir)
+            os.makedirs(b_dir)
+
+            with open(os.path.join(a_dir, "index.html"), "wb") as f:
+                f.write(b"<title>A1</title><p>initialword</p>\n")
+            with open(os.path.join(b_dir, "index.html"), "wb") as f:
+                f.write(b"<title>B1</title>\n")
+            redir_b = os.path.join(tmp_real, "r_b.txt")
+            with open(redir_b, "w", encoding="utf-8") as f:
+                f.write("/x /y1 301\n")
+
+            port = find_free_port()
+            conf_path = os.path.join(tmp_real, "bzot.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {port}\n"
+                    f"log = none\n"
+                    f"\n"
+                    f"[site a.test]\n"
+                    f"docroot = a\n"
+                    f"search = true\n"
+                    f"\n"
+                    f"[site b.test]\n"
+                    f"docroot = b\n"
+                    f"redirects = r_b.txt\n"
+                )
+
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-f", conf_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+
+                # Mutate both sites' files and send SIGHUP
+                with open(os.path.join(a_dir, "index.html"), "wb") as f:
+                    f.write(b"<title>A2</title><p>reloadedvhosttoken</p>\n")
+                with open(redir_b, "w", encoding="utf-8") as f:
+                    f.write("/x /y2 302\n")
+
+                proc.send_signal(signal.SIGHUP)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    _, _, body = parse_response(
+                        self.send_raw(
+                            port, b"GET /search?q=reloadedvhosttoken HTTP/1.1\r\nHost: a.test\r\n\r\n"
+                        )
+                    )
+                    if json.loads(body.decode("utf-8"))["total"] == 1:
+                        break
+                    time.sleep(0.05)
+
+                st_b, hdrs_b, _ = parse_response(
+                    self.send_raw(port, b"GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n")
+                )
+                self.assertEqual(st_b, "HTTP/1.1 302 Found")
+                self.assertEqual(hdrs_b.get("location"), "/y2")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("[a.test] Search index reloaded:", out)
+            self.assertIn("[b.test] Redirects reloaded:", out)
+
+    # Testing TLS SNI certificate selection, per-site mTLS isolation, SNI/Host 421, and shared [server] cert.
+    @unittest.skipUnless(bzot_has_tls(), "Binary built without TLS support (TLS=0)")
+    def test_vhosts_sni_certs_mtls_and_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            a_dir = os.path.join(tmp_real, "a")
+            b_dir = os.path.join(tmp_real, "b")
+            os.makedirs(a_dir)
+            os.makedirs(b_dir)
+            with open(os.path.join(a_dir, "index.html"), "wb") as f:
+                f.write(b"<h1>Site A TLS</h1>\n")
+            with open(os.path.join(b_dir, "index.html"), "wb") as f:
+                f.write(b"<h1>Site B mTLS</h1>\n")
+
+            cert_a = os.path.join(tmp_real, "a.pem")
+            key_a = os.path.join(tmp_real, "a.key")
+            cert_b = os.path.join(tmp_real, "b.pem")
+            key_b = os.path.join(tmp_real, "b.key")
+            ca_cert = os.path.join(tmp_real, "ca.pem")
+            ca_key = os.path.join(tmp_real, "ca.key")
+            cli_csr = os.path.join(tmp_real, "cli.csr")
+            cli_cert = os.path.join(tmp_real, "cli.pem")
+            cli_key = os.path.join(tmp_real, "cli.key")
+
+            for cmd in [
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", key_a, "-out", cert_a, "-days", "1", "-subj", "/CN=site-a.test"],
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", key_b, "-out", cert_b, "-days", "1", "-subj", "/CN=site-b.test"],
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", ca_key, "-out", ca_cert, "-days", "1", "-subj", "/CN=SiteB-CA"],
+                ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", cli_key, "-out", cli_csr, "-subj", "/CN=SiteB-Client"],
+                ["openssl", "x509", "-req", "-in", cli_csr, "-CA", ca_cert, "-CAkey", ca_key,
+                 "-CAcreateserial", "-out", cli_cert, "-days", "1"],
+            ]:
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            with open(cert_a, "r", encoding="utf-8") as f:
+                pem_a = f.read().strip()
+            with open(cert_b, "r", encoding="utf-8") as f:
+                pem_b = f.read().strip()
+
+            port = find_free_port()
+            conf_path = os.path.join(tmp_real, "sni.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {port}\n"
+                    f"log = none\n"
+                    f"\n"
+                    f"[site site-a.test]\n"
+                    f"docroot = a\n"
+                    f"tls_cert = a.pem\n"
+                    f"tls_key = a.key\n"
+                    f"\n"
+                    f"[site site-b.test]\n"
+                    f"docroot = b\n"
+                    f"tls_cert = b.pem\n"
+                    f"tls_key = b.key\n"
+                    f"tls_client_ca = ca.pem\n"
+                )
+
+            anon_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            anon_ctx.check_hostname = False
+            anon_ctx.verify_mode = ssl.CERT_NONE
+
+            mtls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            mtls_ctx.check_hostname = False
+            mtls_ctx.verify_mode = ssl.CERT_NONE
+            mtls_ctx.load_cert_chain(certfile=cli_cert, keyfile=cli_key)
+
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-f", conf_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_tls_listen(port, proc, "site-a.test", anon_ctx)
+
+                # 1. SNI site-a.test serves cert A and needs no client cert
+                raw_a, got_pem_a = self.send_tls(
+                    port, b"GET / HTTP/1.1\r\nHost: site-a.test\r\n\r\n", "site-a.test", anon_ctx
+                )
+                self.assertEqual(got_pem_a, pem_a)
+                st_a, _, body_a = parse_response(raw_a)
+                self.assertEqual(st_a, "HTTP/1.1 200 OK")
+                self.assertIn(b"Site A TLS", body_a)
+
+                # 2. SNI site-b.test without client cert fails TLS handshake / verification
+                rejected = False
+                try:
+                    raw_no_cert, _ = self.send_tls(
+                        port, b"GET / HTTP/1.1\r\nHost: site-b.test\r\n\r\n", "site-b.test", anon_ctx
+                    )
+                    if not raw_no_cert:
+                        rejected = True
+                except (ssl.SSLError, OSError):
+                    rejected = True
+                self.assertTrue(rejected, "site-b.test must reject clients without valid mTLS cert")
+
+                # 3. SNI site-b.test with valid client cert serves cert B and 200 OK
+                raw_b, got_pem_b = self.send_tls(
+                    port, b"GET / HTTP/1.1\r\nHost: site-b.test\r\n\r\n", "site-b.test", mtls_ctx
+                )
+                self.assertEqual(got_pem_b, pem_b)
+                st_b, _, body_b = parse_response(raw_b)
+                self.assertEqual(st_b, "HTTP/1.1 200 OK")
+                self.assertIn(b"Site B mTLS", body_b)
+
+                # 4. SNI vs Host mismatch (SNI site-a.test, Host: site-b.test) -> 421 Misdirected Request
+                raw_mis, _ = self.send_tls(
+                    port, b"GET / HTTP/1.1\r\nHost: site-b.test\r\n\r\n", "site-a.test", anon_ctx
+                )
+                st_mis, _, _ = parse_response(raw_mis)
+                self.assertEqual(st_mis, "HTTP/1.1 421 Misdirected Request")
+
+                # 5. Unknown SNI and missing SNI are rejected at handshake
+                for bad_sni in ["alien.test", None]:
+                    with self.assertRaises((ssl.SSLError, OSError)):
+                        self.send_tls(
+                            port, b"GET / HTTP/1.1\r\nHost: site-a.test\r\n\r\n", bad_sni, anon_ctx
+                        )
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                _, err = proc.communicate(timeout=3)
+            self.assertEqual(proc.returncode, 0, err)
+
+            # 6. Shared [server] tls_cert / tls_key works cleanly across multiple [site] blocks
+            shared_port = find_free_port()
+            shared_conf = os.path.join(tmp_real, "shared_tls.conf")
+            with open(shared_conf, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {shared_port}\n"
+                    f"tls_cert = a.pem\n"
+                    f"tls_key = a.key\n"
+                    f"log = none\n"
+                    f"\n"
+                    f"[site site-a.test]\n"
+                    f"docroot = a\n"
+                    f"\n"
+                    f"[site site-b.test]\n"
+                    f"docroot = b\n"
+                )
+
+            proc2 = subprocess.Popen(
+                [BZOT_BIN, "-f", shared_conf],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_tls_listen(shared_port, proc2, "site-a.test", anon_ctx)
+                raw_s, got_pem_s = self.send_tls(
+                    shared_port,
+                    b"GET / HTTP/1.1\r\nHost: site-b.test\r\n\r\n",
+                    "site-b.test",
+                    anon_ctx,
+                )
+                self.assertEqual(got_pem_s, pem_a)
+                st_s, _, body_s = parse_response(raw_s)
+                self.assertEqual(st_s, "HTTP/1.1 200 OK")
+                self.assertIn(b"Site B mTLS", body_s)
+            finally:
+                proc2.send_signal(signal.SIGTERM)
+                _, err2 = proc2.communicate(timeout=3)
+            self.assertEqual(proc2.returncode, 0, err2)
 
 
 if __name__ == "__main__":

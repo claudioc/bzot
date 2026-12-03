@@ -97,6 +97,7 @@ static const char *status_reason(int status) {
     case 405: return "Method Not Allowed";
     case 410: return "Gone";
     case 416: return "Range Not Satisfiable";
+    case 421: return "Misdirected Request";
     case 431: return "Request Header Fields Too Large";
     case 503: return "Service Unavailable";
     default:  return "Internal Server Error";
@@ -1327,47 +1328,97 @@ bool http_append_encoded(char *out, size_t out_size, size_t *pos, unsigned char 
   return true;
 }
 
-int http_build_location(const char *path, const char *query, char *out, size_t out_size) {
-  if (path == NULL || out == NULL || out_size == 0) {
-    return -1;
+bool http_is_valid_http_url(const char *url) {
+  if (url == NULL) {
+    return false;
   }
+  size_t prefix_len = 0;
+  if (strncmp(url, "http://", 7) == 0) {
+    prefix_len = 7;
+  } else if (strncmp(url, "https://", 8) == 0) {
+    prefix_len = 8;
+  } else {
+    return false;
+  }
+  unsigned char h = (unsigned char)url[prefix_len];
+  if (h <= 0x20 || h == 0x7F || h == '/' || h == '?' || h == '#') {
+    return false;
+  }
+  return true;
+}
 
-  size_t pos = 0;
-
+/*
+ * Appends "/<encoded path>[?encoded query]" onto out[0..out_size) at *pos.
+ * When force_trailing_slash is true, guarantees a trailing '/' before '?'.
+ */
+static bool append_encoded_path_and_query(const char *path,
+                                          const char *query,
+                                          bool force_trailing_slash,
+                                          char *out,
+                                          size_t out_size,
+                                          size_t *pos) {
   /* Collapse leading slashes: "//evil.com" must never become protocol-relative */
   while (*path == '/') {
     path++;
   }
-  if (!http_append_encoded(out, out_size, &pos, '/', true)) {
-    return -1;
+  if (!http_append_encoded(out, out_size, pos, '/', true)) {
+    return false;
   }
 
   /* Re-encode the decoded path ('%', '\\', spaces, non-ASCII, ... become %XX) */
   for (const unsigned char *p = (const unsigned char *)path; *p != '\0'; p++) {
-    if (!http_append_encoded(out, out_size, &pos, *p, http_is_path_safe(*p))) {
-      return -1;
+    if (!http_append_encoded(out, out_size, pos, *p, http_is_path_safe(*p))) {
+      return false;
     }
   }
-  if (pos == 0 || out[pos - 1] != '/') {
-    if (!http_append_encoded(out, out_size, &pos, '/', true)) {
-      return -1;
+  if (force_trailing_slash && (*pos == 0 || out[*pos - 1] != '/')) {
+    if (!http_append_encoded(out, out_size, pos, '/', true)) {
+      return false;
     }
   }
 
   /* Query is still raw/percent-encoded: keep '%' and '?', escape anything else unsafe */
   if (query != NULL && query[0] != '\0') {
-    if (!http_append_encoded(out, out_size, &pos, '?', true)) {
-      return -1;
+    if (!http_append_encoded(out, out_size, pos, '?', true)) {
+      return false;
     }
     for (const unsigned char *q = (const unsigned char *)query; *q != '\0'; q++) {
       bool keep = http_is_path_safe(*q) || *q == '%' || *q == '?';
-      if (!http_append_encoded(out, out_size, &pos, *q, keep)) {
-        return -1;
+      if (!http_append_encoded(out, out_size, pos, *q, keep)) {
+        return false;
       }
     }
   }
+  return true;
+}
 
-  return 0;
+int http_build_location(const char *path, const char *query, char *out, size_t out_size) {
+  if (path == NULL || out == NULL || out_size == 0) {
+    return -1;
+  }
+  size_t pos = 0;
+  return append_encoded_path_and_query(path, query, true, out, out_size, &pos) ? 0 : -1;
+}
+
+int http_build_domain_redirect(const char *base_url,
+                               const char *path,
+                               const char *query,
+                               char *out,
+                               size_t out_size) {
+  if (base_url == NULL || base_url[0] == '\0' || path == NULL || out == NULL || out_size == 0) {
+    return -1;
+  }
+  size_t blen = strlen(base_url);
+  while (blen > 0 && base_url[blen - 1] == '/') {
+    blen--;
+  }
+  if (blen == 0 || blen >= out_size) {
+    return -1;
+  }
+  memcpy(out, base_url, blen);
+  out[blen] = '\0';
+  size_t pos = blen;
+  return append_encoded_path_and_query(path, query, false, out, out_size, &pos) ? 0 : -1;
 }
 
 void http_send_redirect(net_conn_t *conn,

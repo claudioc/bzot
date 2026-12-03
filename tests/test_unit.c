@@ -1770,7 +1770,7 @@ static void test_dry_helpers(void) {
   assert(!config_validate_bind_addr(""));
 
   assert(config_validate_server_id(""));
-  assert(config_validate_server_id("bzot/0.10.0"));
+  assert(config_validate_server_id("bzot/1.0.0"));
   assert(!config_validate_server_id("bad\rid"));
   char long_id[CONFIG_MAX_SERVER_ID_LEN + 2];
   memset(long_id, 'a', sizeof(long_id) - 1);
@@ -1833,6 +1833,143 @@ static void test_dry_helpers(void) {
   rmdir(tmpdir);
 }
 
+/* Testing config_normalize_host, domain redirect builder, and [site] INI parsing/validation. */
+static void test_vhosts_config_and_http(void) {
+  char hbuf[CONFIG_MAX_HOST_LEN + 1];
+  assert(config_normalize_host("Example.COM", hbuf, sizeof(hbuf), false) &&
+         strcmp(hbuf, "example.com") == 0);
+  assert(config_normalize_host("Claudio.Cica.LI:8443", hbuf, sizeof(hbuf), true) &&
+         strcmp(hbuf, "claudio.cica.li") == 0);
+  assert(config_normalize_host("127.0.0.1:8081", hbuf, sizeof(hbuf), true) &&
+         strcmp(hbuf, "127.0.0.1") == 0);
+  assert(!config_normalize_host("example.com:8080", hbuf, sizeof(hbuf), false));
+  assert(!config_normalize_host("example.com:0", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("example.com:", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("*.example.com", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("a..b.com", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("-bad.com", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("bad-.com", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("bad.com.", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("[::1]:8080", hbuf, sizeof(hbuf), true));
+  assert(!config_normalize_host("", hbuf, sizeof(hbuf), true));
+
+  assert(http_is_valid_http_url("https://claudio.cica.li"));
+  assert(http_is_valid_http_url("http://localhost:8081/blog"));
+  assert(!http_is_valid_http_url("ftp://example.com"));
+  assert(!http_is_valid_http_url("https:///bad"));
+  assert(!http_is_valid_http_url("/relative"));
+
+  char loc[HTTP_MAX_LOCATION];
+  assert(http_build_domain_redirect(
+             "https://claudio.cica.li/", "/posts/my post", "a=1&b=2", loc, sizeof(loc)) == 0);
+  assert(strcmp(loc, "https://claudio.cica.li/posts/my%20post?a=1&b=2") == 0);
+  assert(http_build_domain_redirect("https://claudio.cica.li", "/", "", loc, sizeof(loc)) == 0);
+  assert(strcmp(loc, "https://claudio.cica.li/") == 0);
+  assert(http_build_domain_redirect(
+             "https://claudio.cica.li", "////evil.com/x/", NULL, loc, sizeof(loc)) == 0);
+  assert(strcmp(loc, "https://claudio.cica.li/evil.com/x/") == 0);
+
+  const char *good_vhost_ini =
+      "[server]\n"
+      "port = 443\n"
+      "bind = 0.0.0.0\n"
+      "tls_cert = shared.pem\n"
+      "tls_key = shared.key\n"
+      "[site Cica.LI WWW.Cica.LI]\n"
+      "redirect = https://claudio.cica.li/\n"
+      "redirect_status = 308\n"
+      "[site claudio.cica.li]\n"
+      "docroot = sites/claudio\n"
+      "search = true\n"
+      "redirects = rules/_redirects\n"
+      "auth_file = secrets/htpasswd\n"
+      "auth_realm = \"Blog Admin\"\n"
+      "precompressed = false\n"
+      "tls_cert = certs/claudio.pem\n"
+      "tls_key = certs/claudio.key\n"
+      "tls_client_ca = certs/ca.pem\n";
+
+  config_doc_t *doc = config_parse(good_vhost_ini, strlen(good_vhost_ini), "/etc/bzot", "v.conf");
+  assert(doc != NULL);
+  assert(config_site_count(doc) == 2);
+
+  const config_site_t *s0 = config_site_at(doc, 0);
+  assert(s0 != NULL);
+  assert(s0->host_count == 2);
+  assert(strcmp(s0->hosts[0], "cica.li") == 0);
+  assert(strcmp(s0->hosts[1], "www.cica.li") == 0);
+  assert(strcmp(s0->redirect_url, "https://claudio.cica.li") == 0);
+  assert(s0->redirect_status == 308);
+  assert(s0->docroot == NULL);
+
+  const config_site_t *s1 = config_site_at(doc, 1);
+  assert(s1 != NULL && s1->host_count == 1);
+  assert(strcmp(s1->hosts[0], "claudio.cica.li") == 0);
+  assert(strcmp(s1->docroot, "/etc/bzot/sites/claudio") == 0);
+  assert(s1->enable_search == true);
+  assert(strcmp(s1->redirects_file, "/etc/bzot/rules/_redirects") == 0);
+  assert(strcmp(s1->auth_file, "/etc/bzot/secrets/htpasswd") == 0);
+  assert(strcmp(s1->auth_realm, "Blog Admin") == 0);
+  assert(s1->auth_realm_set == true);
+  assert(s1->enable_precompressed == false);
+  assert(strcmp(s1->tls_cert, "/etc/bzot/certs/claudio.pem") == 0);
+  assert(strcmp(s1->tls_key, "/etc/bzot/certs/claudio.key") == 0);
+  assert(strcmp(s1->tls_client_ca, "/etc/bzot/certs/ca.pem") == 0);
+  assert(config_site_at(doc, 2) == NULL);
+  config_free(doc);
+
+  const char *bad_vhosts[] = {
+      /* wildcard host rejected */
+      "[server]\n[site *.example.com]\ndocroot = .\n",
+      /* missing host name in [site] */
+      "[server]\n[site]\ndocroot = .\n",
+      /* duplicate host across sites */
+      "[server]\n[site a.test]\ndocroot = a\n[site b.test A.TEST]\ndocroot = b\n",
+      /* duplicate alias within same site */
+      "[server]\n[site a.test a.test]\ndocroot = a\n",
+      /* site-scoped keys forbidden in [server] when [site] is defined */
+      "[server]\ndocroot = .\n[site a.test]\ndocroot = a\n",
+      "[server]\nsearch = true\n[site a.test]\ndocroot = a\n",
+      "[server]\nredirects = r\n[site a.test]\ndocroot = a\n",
+      "[server]\nauth_file = h\n[site a.test]\ndocroot = a\n",
+      "[server]\nauth_realm = \"R\"\n[site a.test]\ndocroot = a\n",
+      "[server]\nprecompressed = false\n[site a.test]\ndocroot = a\n",
+      /* neither docroot nor redirect */
+      "[server]\n[site a.test]\nsearch = true\n",
+      /* both docroot and redirect */
+      "[server]\n[site a.test]\ndocroot = a\nredirect = https://b.test\n",
+      /* redirect site with docroot/search/auth/precompressed */
+      "[server]\n[site a.test]\nredirect = https://b.test\nsearch = true\n",
+      "[server]\n[site a.test]\nredirect = https://b.test\nprecompressed = true\n",
+      /* static site with redirect_status */
+      "[server]\n[site a.test]\ndocroot = a\nredirect_status = 302\n",
+      /* redirect containing query/fragment or invalid status */
+      "[server]\n[site a.test]\nredirect = https://b.test/?x=1\n",
+      "[server]\n[site a.test]\nredirect = https://b.test\nredirect_status = 200\n",
+      /* server-only key in [site] and site-only key in [server] */
+      "[server]\n[site a.test]\nport = 8081\ndocroot = a\n",
+      "[server]\nredirect = https://b.test\n",
+      /* auth_realm without auth_file inside [site] */
+      "[server]\n[site a.test]\ndocroot = a\nauth_realm = \"X\"\n",
+      /* incomplete per-site TLS pair */
+      "[server]\n[site a.test]\ndocroot = a\ntls_cert = c.pem\n",
+  };
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+
+  for (size_t i = 0; i < sizeof(bad_vhosts) / sizeof(bad_vhosts[0]); i++) {
+    dup2(devnull, STDERR_FILENO);
+    config_doc_t *bdoc = config_parse(bad_vhosts[i], strlen(bad_vhosts[i]), "/tmp", "badv.conf");
+    dup2(saved_err, STDERR_FILENO);
+    assert(bdoc == NULL);
+  }
+
+  close(devnull);
+  close(saved_err);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1867,6 +2004,7 @@ int main(void) {
   test_config_parse_and_load();
   test_config_parse_rejects_invalid();
   test_dry_helpers();
+  test_vhosts_config_and_http();
 
   puts("All C unit tests passed.");
   return 0;

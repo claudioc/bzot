@@ -1,7 +1,7 @@
 /**
  * Bzot - The HTTP Server that searches
  * lib/config.h: Runtime configuration struct, compile-time defaults, and
- *               strict INI configuration file parser ([server] section).
+ *               strict INI configuration file parser ([server] & [site]).
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -76,6 +76,26 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
 #define CONFIG_MAX_FILE_BYTES (64 * 1024)
 #define CONFIG_MAX_LINE_LEN 4096
 #define CONFIG_MAX_SERVER_ID_LEN 128
+#define CONFIG_MAX_SITES 64
+#define CONFIG_MAX_SITE_HOSTS 8
+#define CONFIG_MAX_HOST_LEN 253
+
+typedef struct {
+  const char *hosts[CONFIG_MAX_SITE_HOSTS];
+  size_t host_count;
+  const char *docroot;
+  const char *redirect_url;
+  int redirect_status;
+  bool enable_search;
+  const char *redirects_file;
+  const char *auth_file;
+  const char *auth_realm;
+  bool auth_realm_set;
+  bool enable_precompressed;
+  const char *tls_cert;
+  const char *tls_key;
+  const char *tls_client_ca;
+} config_site_t;
 
 typedef struct config_doc config_doc_t;
 
@@ -104,8 +124,21 @@ config_doc_t *config_parse(const char *buf,
  */
 void config_apply(const config_doc_t *doc, bzot_config_t *cfg, bool *auth_realm_set);
 
+/* Returns the number of [site ...] blocks parsed in doc (0 if single-site). */
+size_t config_site_count(const config_doc_t *doc);
+
+/* Returns the read-only parsed view of site index, or NULL if out of range. */
+const config_site_t *config_site_at(const config_doc_t *doc, size_t index);
+
 /* Frees all memory associated with doc. Safe to call with NULL. */
 void config_free(config_doc_t *doc);
+
+/*
+ * Validates and normalizes a hostname (lowercase ASCII DNS/IPv4 labels, no
+ * wildcards or empty labels). When allow_port is true, accepts an optional
+ * valid ':port' suffix and strips it from out.
+ */
+bool config_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port);
 
 /* Parses a port string strictly as ASCII digits in [1..65535]. */
 bool config_parse_port(const char *val, int *out_port);

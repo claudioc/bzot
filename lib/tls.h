@@ -39,7 +39,33 @@ bool tls_is_supported(void);
  */
 tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path);
 
-/* Releases a TLS context created by tls_init(). Safe to call with NULL. */
+/*
+ * Initializes an SNI-capable TLS context for virtual hosting. default_cert /
+ * default_key / default_client_ca may be NULL when every virtual host supplies
+ * its own certificate and key via tls_add_sni_host().
+ */
+tls_ctx_t *tls_init_sni(const char *default_cert,
+                        const char *default_key,
+                        const char *default_client_ca);
+
+/*
+ * Registers hostname -> (cert_path, key_path, client_ca_path) on an SNI
+ * context created with tls_init_sni(). Identical cert/key/CA tuples share a
+ * single underlying SSL_CTX. Returns false on invalid input or OpenSSL error.
+ */
+bool tls_add_sni_host(tls_ctx_t *ctx,
+                      const char *hostname,
+                      const char *cert_path,
+                      const char *key_path,
+                      const char *client_ca_path);
+
+/*
+ * Returns the lowercased TLS SNI servername negotiated for conn, or NULL when
+ * SNI was not negotiated (e.g. non-SNI single-site mode or TLS=0).
+ */
+const char *tls_conn_servername(const tls_conn_t *conn);
+
+/* Releases a TLS context created by tls_init() or tls_init_sni(). Safe with NULL. */
 void tls_shutdown(tls_ctx_t *ctx);
 
 /*

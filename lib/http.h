@@ -206,12 +206,30 @@ void http_send_unauthorized(net_conn_t *conn,
                             const char *server_header);
 
 /*
+ * Returns true if url starts with "http://" or "https://" followed by a
+ * non-empty valid host character.
+ */
+bool http_is_valid_http_url(const char *url);
+
+/*
  * Builds a safe "<path>/[?query]" redirect target for directory requests.
  * Collapses leading slashes (so "//host" can never become a protocol-relative
  * URL), percent-encodes the decoded path, and appends the raw query string.
  * Returns 0 on success, -1 if out is too small.
  */
 int http_build_location(const char *path, const char *query, char *out, size_t out_size);
+
+/*
+ * Builds a domain-level redirect Location "<base_url>/<path>[?query]" where
+ * base_url is stripped of any trailing '/', leading slashes on path are
+ * collapsed, unsafe characters in path and query are percent-encoded, and
+ * whether path ends with '/' is preserved. Returns 0 on success, -1 on error.
+ */
+int http_build_domain_redirect(const char *base_url,
+                               const char *path,
+                               const char *query,
+                               char *out,
+                               size_t out_size);
 
 /*
  * Sends an HTTP 3xx redirect (301, 302, 307, or 308) to location.

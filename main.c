@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -250,7 +251,7 @@ static void print_usage(const char *prog) {
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
           "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] [-Z] "
           "[-L anon|errors|none|full] [-v] [-h]\n"
-          "  -f file       Load [server] settings from INI config file (CLI flags override)\n"
+          "  -f file       Load [server] and optional [site] settings from INI config file\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -268,7 +269,7 @@ static void print_usage(const char *prog) {
           "  -r file       Load URL redirect / 410 Gone rules from file\n"
           "  -I            Dry-run inspection for -d docroot and/or -r file, print stats,\n"
           "                and exit without binding a socket\n"
-          "  -t input      Run a one-shot test during -I (search query, or URL path with -r)\n"
+          "  -t input      Run a one-shot test during -I (query, path with -r, or URL with [site])\n"
           "  -Z            Disable serving pre-compressed .br/.gz static files\n"
           "  -L mode       Access log mode: anon (default, /24 IPv4 mask), errors (4xx/5xx\n"
           "                only, /24 mask), none (disable access logs), or full (raw IP)\n"
@@ -431,6 +432,7 @@ static void anonymize_ipv4(const char *ip, char *out, size_t out_size) {
 /* Writes a single-line UTC access log entry respecting the configured privacy mode. */
 static void access_log(log_mode_t mode,
                        const char *client_ip,
+                       const char *host,
                        int status,
                        const char *method,
                        const char *path) {
@@ -456,12 +458,22 @@ static void access_log(log_mode_t mode,
   if (gmtime_r(&now, &gm) != NULL) {
     strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &gm);
   }
-  printf("%s %s %d %s %s\n",
-         ts,
-         logged_ip,
-         status,
-         method ? method : "-",
-         path ? path : "-");
+  if (host != NULL) {
+    printf("%s %s %s %d %s %s\n",
+           ts,
+           logged_ip,
+           host,
+           status,
+           method ? method : "-",
+           path ? path : "-");
+  } else {
+    printf("%s %s %d %s %s\n",
+           ts,
+           logged_ip,
+           status,
+           method ? method : "-",
+           path ? path : "-");
+  }
   fflush(stdout);
 }
 
@@ -549,6 +561,428 @@ static bool inspect_resolve_file(const char *label,
     return false;
   }
   return true;
+}
+
+typedef struct {
+  const char *hosts[CONFIG_MAX_SITE_HOSTS];
+  size_t host_count;
+  bool is_redirect;
+  const char *redirect_url;
+  int redirect_status;
+  const char *docroot_cfg;
+  char docroot_real[PATH_MAX];
+  bool enable_search;
+  const char *redirects_file;
+  char redirects_real[PATH_MAX];
+  redirect_table_t *redirects;
+  const char *auth_file;
+  const char *auth_realm;
+  auth_store_t *auth_store;
+  bool allow_precompressed;
+  const char *tls_cert;
+  const char *tls_key;
+  const char *tls_client_ca;
+  search_index_t *search_idx;
+} site_runtime_t;
+
+/* Frees all per-site loaded runtime objects and the sites array itself. */
+static void free_runtime_sites(site_runtime_t *sites, size_t site_count) {
+  if (sites == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < site_count; i++) {
+    redirects_free(sites[i].redirects);
+    search_free(sites[i].search_idx);
+    auth_free(sites[i].auth_store);
+  }
+  free(sites);
+}
+
+/* Finds the site whose host list matches lowercased norm_host, or NULL. */
+static const site_runtime_t *find_site_for_host(const site_runtime_t *sites,
+                                                size_t site_count,
+                                                const char *norm_host) {
+  if (sites == NULL || norm_host == NULL || norm_host[0] == '\0') {
+    return NULL;
+  }
+  for (size_t i = 0; i < site_count; i++) {
+    for (size_t h = 0; h < sites[i].host_count; h++) {
+      if (strcmp(sites[i].hosts[h], norm_host) == 0) {
+        return &sites[i];
+      }
+    }
+  }
+  return NULL;
+}
+
+/* Parses and clamps /search?q=...&limit=... query parameters for HTTP and -I -t. */
+static bool parse_search_query_params(const char *query,
+                                      char *qbuf,
+                                      size_t qbuf_size,
+                                      size_t *out_limit) {
+  if (http_query_param(query, "q", qbuf, qbuf_size) < 0) {
+    return false;
+  }
+  qbuf[clamp_utf8_len(qbuf, SEARCH_MAX_QUERY_BYTES)] = '\0';
+
+  char lbuf[32];
+  int l_rc = http_query_param(query, "limit", lbuf, sizeof(lbuf));
+  if (l_rc < 0) {
+    return false;
+  }
+
+  size_t limit = SEARCH_DEFAULT_LIMIT;
+  if (l_rc == 1 && lbuf[0] != '\0') {
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(lbuf, &end, 10);
+    if (errno == 0 && end != lbuf && *end == '\0' && val > 0) {
+      limit = (val > (long)SEARCH_MAX_LIMIT) ? SEARCH_MAX_LIMIT : (size_t)val;
+    }
+  }
+  *out_limit = limit;
+  return true;
+}
+
+/* Prints search index inspection metrics for -I. */
+static void print_search_stats(const char *label, const search_stats_t *st) {
+  printf("Search index inspection for %s:\n"
+         "  Documents indexed : %zu\n"
+         "  Distinct terms    : %zu\n"
+         "  Total postings    : %zu\n"
+         "  Extracted text    : %.1f KiB (%zu bytes)\n"
+         "  Estimated index   : %.1f KiB (%zu bytes)\n"
+         "  Build time        : %.2f ms\n"
+         "  Skipped           : %zu noindex, %zu >2MiB, %zu depth, %zu ram-cap\n",
+         label,
+         st->doc_count,
+         st->term_count,
+         st->posting_count,
+         (double)st->text_bytes / 1024.0,
+         st->text_bytes,
+         (double)st->estimated_bytes / 1024.0,
+         st->estimated_bytes,
+         st->build_ms,
+         st->skipped_noindex,
+         st->skipped_large,
+         st->skipped_depth,
+         st->skipped_ram);
+
+  if (st->docs_capped || st->discovery_capped) {
+    printf("  Caps reached      :%s%s\n",
+           st->docs_capped ? " max-docs" : "",
+           st->discovery_capped ? " max-discovered-files" : "");
+  }
+}
+
+/* Executes and prints one search query for -I -t inspection. */
+static bool run_inspect_search_query(const search_index_t *idx,
+                                     const char *qbuf,
+                                     size_t limit) {
+  search_results_t results;
+  if (search_query(idx, qbuf, limit, &results) != 0) {
+    fprintf(stderr, "Search query failed\n");
+    return false;
+  }
+
+  if (results.total == 0) {
+    printf("Query: \"%s\" (0 matches)\n", qbuf);
+  } else {
+    printf("Query: \"%s\" (%zu total matches, showing %zu):\n",
+           qbuf,
+           results.total,
+           results.count);
+    for (size_t i = 0; i < results.count; i++) {
+      const search_hit_t *hit = &results.hits[i];
+      printf("  %zu. [%.4f] %s - %s\n", i + 1, hit->score, hit->url, hit->title);
+      if (hit->snippet[0] != '\0') {
+        printf("     %s\n", hit->snippet);
+      }
+    }
+  }
+  search_results_free(&results);
+  return true;
+}
+
+/*
+ * Splits an http(s)://host[:port][/path][?query][#frag] URL for -I -t in
+ * virtual-host mode.
+ */
+static bool parse_inspect_vhost_url(const char *url,
+                                    char *out_host,
+                                    size_t host_size,
+                                    char *out_path,
+                                    size_t path_size,
+                                    char *out_query,
+                                    size_t query_size) {
+  size_t scheme_len = 0;
+  if (strncmp(url, "http://", 7) == 0) {
+    scheme_len = 7;
+  } else if (strncmp(url, "https://", 8) == 0) {
+    scheme_len = 8;
+  } else {
+    fprintf(stderr, "Test URL '%s' in [site] mode must start with 'http://' or 'https://'\n", url);
+    return false;
+  }
+
+  const char *auth_start = url + scheme_len;
+  const char *p = auth_start;
+  while (*p != '\0' && *p != '/' && *p != '?' && *p != '#') {
+    p++;
+  }
+  size_t hlen = (size_t)(p - auth_start);
+  if (hlen == 0 || hlen > CONFIG_MAX_HOST_LEN + 6) {
+    fprintf(stderr, "Invalid host in test URL '%s'\n", url);
+    return false;
+  }
+
+  char raw_host[CONFIG_MAX_HOST_LEN + 8];
+  memcpy(raw_host, auth_start, hlen);
+  raw_host[hlen] = '\0';
+  if (!config_normalize_host(raw_host, out_host, host_size, true)) {
+    fprintf(stderr, "Invalid host '%s' in test URL '%s'\n", raw_host, url);
+    return false;
+  }
+
+  if (*p == '/') {
+    if (http_split_target(p, strlen(p), out_path, path_size, out_query, query_size) != 0) {
+      fprintf(stderr, "Invalid path/query in test URL '%s'\n", url);
+      return false;
+    }
+  } else {
+    char synthetic[HTTP_MAX_PATH + 1];
+    size_t rem = strlen(p);
+    if (rem >= HTTP_MAX_PATH) {
+      fprintf(stderr, "Test URL '%s' exceeds maximum path length\n", url);
+      return false;
+    }
+    synthetic[0] = '/';
+    if (rem > 0) {
+      memcpy(synthetic + 1, p, rem);
+    }
+    if (http_split_target(synthetic, rem + 1, out_path, path_size, out_query, query_size) != 0) {
+      fprintf(stderr, "Invalid query in test URL '%s'\n", url);
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Runs `bzot -I` dry-run inspection when [site] virtual hosts are configured. */
+static int run_inspect_vhosts(const bzot_config_t *cfg,
+                              const char *config_file,
+                              const char *config_real,
+                              site_runtime_t *sites,
+                              size_t site_count,
+                              bool any_tls,
+                              const char *test_input) {
+  if (any_tls && !tls_is_supported()) {
+    fprintf(stderr,
+            "TLS configured in '%s', but bzot was built without TLS support (TLS=0)\n",
+            config_file);
+    return EXIT_FAILURE;
+  }
+
+  char shared_cert_real[PATH_MAX] = "";
+  char shared_key_real[PATH_MAX] = "";
+  char shared_ca_real[PATH_MAX] = "";
+  if (cfg->tls_cert != NULL &&
+      !inspect_resolve_file("tls_cert", cfg->tls_cert, shared_cert_real, sizeof(shared_cert_real))) {
+    return EXIT_FAILURE;
+  }
+  if (cfg->tls_key != NULL &&
+      !inspect_resolve_file("tls_key", cfg->tls_key, shared_key_real, sizeof(shared_key_real))) {
+    return EXIT_FAILURE;
+  }
+  if (cfg->tls_client_ca != NULL &&
+      !inspect_resolve_file(
+          "tls_client_ca", cfg->tls_client_ca, shared_ca_real, sizeof(shared_ca_real))) {
+    return EXIT_FAILURE;
+  }
+
+  const char *conf_display =
+      (config_real != NULL && config_real[0] != '\0') ? config_real : config_file;
+  printf("Configuration inspection for %s:\n"
+         "  Listen            : %s:%d (%s, %zu sites)\n"
+         "  User              : %s\n"
+         "  Log mode          : %s\n"
+         "  Server header     : %s\n",
+         conf_display,
+         cfg->bind_addr,
+         cfg->port,
+         any_tls ? "https/sni" : "http",
+         site_count,
+         (cfg->user != NULL) ? cfg->user : "(current)",
+         config_log_mode_name(cfg->log_mode),
+         (cfg->send_server_header && cfg->server_identity != NULL) ? cfg->server_identity
+                                                                  : "(disabled)");
+  if (cfg->tls_cert != NULL) {
+    printf("  Shared TLS cert   : %s\n"
+           "  Shared TLS key    : %s\n",
+           shared_cert_real,
+           shared_key_real);
+  }
+  if (cfg->tls_client_ca != NULL) {
+    printf("  Shared client CA  : %s\n", shared_ca_real);
+  }
+
+  for (size_t i = 0; i < site_count; i++) {
+    site_runtime_t *s = &sites[i];
+    char cert_real[PATH_MAX] = "";
+    char key_real[PATH_MAX] = "";
+    char ca_real[PATH_MAX] = "";
+
+    if (s->tls_cert != NULL &&
+        !inspect_resolve_file("tls_cert", s->tls_cert, cert_real, sizeof(cert_real))) {
+      return EXIT_FAILURE;
+    }
+    if (s->tls_key != NULL &&
+        !inspect_resolve_file("tls_key", s->tls_key, key_real, sizeof(key_real))) {
+      return EXIT_FAILURE;
+    }
+    if (s->tls_client_ca != NULL &&
+        !inspect_resolve_file("tls_client_ca", s->tls_client_ca, ca_real, sizeof(ca_real))) {
+      return EXIT_FAILURE;
+    }
+
+    printf("\n[site");
+    for (size_t h = 0; h < s->host_count; h++) {
+      printf(" %s", s->hosts[h]);
+    }
+    printf("]\n");
+
+    if (s->is_redirect) {
+      printf("  Type              : redirect (%d -> %s)\n", s->redirect_status, s->redirect_url);
+    } else {
+      if (!resolve_docroot(s->docroot_cfg, s->docroot_real, true)) {
+        return EXIT_FAILURE;
+      }
+
+      char auth_real[PATH_MAX] = "";
+      char redir_real[PATH_MAX] = "";
+      if (s->auth_file != NULL &&
+          !inspect_resolve_file("auth_file", s->auth_file, auth_real, sizeof(auth_real))) {
+        return EXIT_FAILURE;
+      }
+      if (s->redirects_file != NULL &&
+          !inspect_resolve_file("redirects file", s->redirects_file, redir_real, sizeof(redir_real))) {
+        return EXIT_FAILURE;
+      }
+
+      printf("  Docroot           : %s\n"
+             "  Precompressed     : %s\n"
+             "  Search            : %s\n"
+             "  Redirects         : %s\n",
+             s->docroot_real,
+             s->allow_precompressed ? "enabled" : "disabled",
+             s->enable_search ? "enabled" : "disabled",
+             (s->redirects_file != NULL) ? redir_real : "(none)");
+      if (s->auth_file != NULL) {
+        printf("  Auth file         : %s (realm: \"%s\")\n", auth_real, s->auth_realm);
+      }
+
+      if (s->redirects_file != NULL) {
+        s->redirects = redirects_load(s->redirects_file);
+        if (s->redirects == NULL) {
+          return EXIT_FAILURE;
+        }
+        redirects_stats_t rst;
+        redirects_get_stats(s->redirects, &rst);
+        printf("  Redirect rules    : %zu (%zu exact, %zu splat, %zu gone)\n",
+               rst.total_rules,
+               rst.exact_rules,
+               rst.splat_rules,
+               rst.gone_rules);
+      }
+
+      if (s->enable_search) {
+        s->search_idx = search_build_index(s->docroot_real);
+        if (s->search_idx == NULL) {
+          fprintf(stderr, "Failed to build search index for '%s'\n", s->docroot_real);
+          return EXIT_FAILURE;
+        }
+        warn_if_search_shadowed(s->docroot_real);
+        search_stats_t st;
+        search_get_stats(s->search_idx, &st);
+        print_search_stats(s->docroot_real, &st);
+      }
+    }
+
+    if (s->tls_cert != NULL) {
+      printf("  TLS cert          : %s\n"
+             "  TLS key           : %s\n",
+             cert_real,
+             key_real);
+    }
+    if (s->tls_client_ca != NULL) {
+      printf("  TLS client CA     : %s\n", ca_real);
+    }
+  }
+
+  if (test_input != NULL) {
+    char host[CONFIG_MAX_HOST_LEN + 1];
+    char path[HTTP_MAX_PATH];
+    char query[HTTP_MAX_PATH];
+    if (!parse_inspect_vhost_url(
+            test_input, host, sizeof(host), path, sizeof(path), query, sizeof(query))) {
+      return EXIT_FAILURE;
+    }
+
+    putchar('\n');
+    const site_runtime_t *matched = find_site_for_host(sites, site_count, host);
+    if (matched == NULL) {
+      printf("Test: \"%s\" -> 421 Misdirected Request (unknown host '%s')\n", test_input, host);
+      return EXIT_SUCCESS;
+    }
+
+    if (matched->is_redirect) {
+      char loc[HTTP_MAX_LOCATION];
+      if (http_build_domain_redirect(matched->redirect_url, path, query, loc, sizeof(loc)) != 0) {
+        fprintf(stderr, "Test: \"%s\" -> error (Location exceeds max length)\n", test_input);
+        return EXIT_FAILURE;
+      }
+      printf("Test: \"%s\" -> %d %s (site redirect)\n", test_input, matched->redirect_status, loc);
+      return EXIT_SUCCESS;
+    }
+
+    if (matched->redirects != NULL) {
+      redirect_match_t rmatch;
+      int rc = redirects_match(matched->redirects, path, query[0] != '\0' ? query : NULL, &rmatch);
+      if (rc < 0) {
+        fprintf(stderr, "Test: \"%s\" -> error (Location exceeds max length)\n", test_input);
+        return EXIT_FAILURE;
+      }
+      if (rc == 1) {
+        if (rmatch.status == 410) {
+          printf("Test: \"%s\" -> 410 Gone (line %zu)\n", test_input, rmatch.rule_line);
+        } else {
+          printf("Test: \"%s\" -> %d %s (line %zu)\n",
+                 test_input,
+                 rmatch.status,
+                 rmatch.location,
+                 rmatch.rule_line);
+        }
+        return EXIT_SUCCESS;
+      }
+    }
+
+    if (matched->search_idx != NULL && strcmp(path, "/search") == 0) {
+      char qbuf[HTTP_MAX_PATH];
+      size_t limit = SEARCH_DEFAULT_LIMIT;
+      if (!parse_search_query_params(query, qbuf, sizeof(qbuf), &limit)) {
+        fprintf(stderr, "Test: \"%s\" -> 400 Bad Request (invalid search query)\n", test_input);
+        return EXIT_FAILURE;
+      }
+      if (!run_inspect_search_query(matched->search_idx, qbuf, limit)) {
+        return EXIT_FAILURE;
+      }
+      return EXIT_SUCCESS;
+    }
+
+    printf("Test: \"%s\" -> no match\n", test_input);
+  }
+
+  return EXIT_SUCCESS;
 }
 
 /*
@@ -661,64 +1095,17 @@ static int run_inspect_mode(const bzot_config_t *cfg,
 
     search_stats_t st;
     search_get_stats(idx, &st);
-
-    printf("Search index inspection for %s:\n"
-           "  Documents indexed : %zu\n"
-           "  Distinct terms    : %zu\n"
-           "  Total postings    : %zu\n"
-           "  Extracted text    : %.1f KiB (%zu bytes)\n"
-           "  Estimated index   : %.1f KiB (%zu bytes)\n"
-           "  Build time        : %.2f ms\n"
-           "  Skipped           : %zu noindex, %zu >2MiB, %zu depth, %zu ram-cap\n",
-           docroot_real,
-           st.doc_count,
-           st.term_count,
-           st.posting_count,
-           (double)st.text_bytes / 1024.0,
-           st.text_bytes,
-           (double)st.estimated_bytes / 1024.0,
-           st.estimated_bytes,
-           st.build_ms,
-           st.skipped_noindex,
-           st.skipped_large,
-           st.skipped_depth,
-           st.skipped_ram);
-
-    if (st.docs_capped || st.discovery_capped) {
-      printf("  Caps reached      :%s%s\n",
-             st.docs_capped ? " max-docs" : "",
-             st.discovery_capped ? " max-discovered-files" : "");
-    }
+    print_search_stats(docroot_real, &st);
 
     if (test_input != NULL) {
       size_t qlen = clamp_utf8_len(test_input, SEARCH_MAX_QUERY_BYTES);
       char qbuf[SEARCH_MAX_QUERY_BYTES + 1];
       memcpy(qbuf, test_input, qlen);
       qbuf[qlen] = '\0';
-
-      search_results_t results;
-      if (search_query(idx, qbuf, SEARCH_DEFAULT_LIMIT, &results) != 0) {
+      if (!run_inspect_search_query(idx, qbuf, SEARCH_DEFAULT_LIMIT)) {
         search_free(idx);
-        fprintf(stderr, "Search query failed\n");
         return EXIT_FAILURE;
       }
-
-      if (results.total == 0) {
-        printf("Query: \"%s\" (0 matches)\n", qbuf);
-      } else {
-        printf("Query: \"%s\" (%zu total matches, showing %zu):\n",
-               qbuf,
-               results.total,
-               results.count);
-        for (size_t i = 0; i < results.count; i++) {
-          const search_hit_t *hit = &results.hits[i];
-          printf("  %zu. [%.4f] %s - %s\n", i + 1, hit->score, hit->url, hit->title);
-          if (hit->snippet[0] != '\0') {
-            printf("     %s\n", hit->snippet);
-          }
-        }
-      }
-      search_results_free(&results);
     }
 
     search_free(idx);
@@ -812,28 +1199,10 @@ static int handle_search_request(net_conn_t *conn,
   bool is_head = (req->method == HTTP_METHOD_HEAD);
 
   char qbuf[HTTP_MAX_PATH];
-  int q_rc = http_query_param(req->query, "q", qbuf, sizeof(qbuf));
-  if (q_rc < 0) {
-    http_send_error(conn, 400, NULL, is_head, server_header);
-    return 400;
-  }
-  qbuf[clamp_utf8_len(qbuf, SEARCH_MAX_QUERY_BYTES)] = '\0';
-
-  char lbuf[32];
-  int l_rc = http_query_param(req->query, "limit", lbuf, sizeof(lbuf));
-  if (l_rc < 0) {
-    http_send_error(conn, 400, NULL, is_head, server_header);
-    return 400;
-  }
-
   size_t limit = SEARCH_DEFAULT_LIMIT;
-  if (l_rc == 1 && lbuf[0] != '\0') {
-    char *end = NULL;
-    errno = 0;
-    long val = strtol(lbuf, &end, 10);
-    if (errno == 0 && end != lbuf && *end == '\0' && val > 0) {
-      limit = (val > (long)SEARCH_MAX_LIMIT) ? SEARCH_MAX_LIMIT : (size_t)val;
-    }
+  if (!parse_search_query_params(req->query, qbuf, sizeof(qbuf), &limit)) {
+    http_send_error(conn, 400, NULL, is_head, server_header);
+    return 400;
   }
 
   search_results_t results;
@@ -850,22 +1219,19 @@ static int handle_search_request(net_conn_t *conn,
 /*
  * Handles a single client connection: applies I/O timeouts, runs the TLS
  * handshake if enabled, reads HTTP request headers up to MAX_REQUEST_SIZE,
- * rejects oversized headers with 431, parses the request, and dispatches in
+ * rejects oversized headers with 431, parses the request, routes Host / SNI in
+ * virtual-host mode (421 on mismatch or unknown host), and dispatches in
  * strict precedence order:
- * Basic Auth (-A) -> Redirects (-r) -> /search (-S) -> Static files.
+ * Domain Redirect -> Basic Auth -> Redirects -> /search -> Static files.
  */
 static void handle_connection(int sockfd,
                               const char *client_ip,
-                              const char *docroot_real,
+                              const site_runtime_t *sites,
+                              size_t site_count,
+                              bool vhost_mode,
                               const char *server_header,
                               tls_ctx_t *tls_ctx,
-                              const auth_store_t *auth_store,
-                              const char *auth_realm,
-                              const redirect_table_t *redirects,
-                              const char *redirects_real,
                               const char *config_real,
-                              const search_index_t *search_idx,
-                              bool allow_precompressed,
                               log_mode_t log_mode) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
   set_deadline(REQUEST_DEADLINE_SEC);
@@ -904,10 +1270,12 @@ static void handle_connection(int sockfd,
 #endif
   set_deadline(RESPONSE_DEADLINE_SEC);
 
+  const char *log_host = vhost_mode ? "-" : NULL;
+
   if (!headers_complete) {
     if (total_read == MAX_REQUEST_SIZE) {
       http_send_error(&conn, 431, NULL, false, server_header);
-      access_log(log_mode, client_ip, 431, NULL, NULL);
+      access_log(log_mode, client_ip, log_host, 431, NULL, NULL);
       if (conn.tls == NULL) {
         shutdown(sockfd, SHUT_WR);
         char drain[1024];
@@ -932,50 +1300,101 @@ static void handle_connection(int sockfd,
   if (parse_err != 0) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_error(&conn, parse_err, NULL, false, server_header);
-    access_log(log_mode, client_ip, parse_err, NULL, NULL);
+    access_log(log_mode, client_ip, log_host, parse_err, NULL, NULL);
     net_conn_close(&conn);
     return;
   }
 
-  const char *method_str = (req.method == HTTP_METHOD_HEAD) ? "HEAD" : "GET";
+  bool is_head = (req.method == HTTP_METHOD_HEAD);
+  const char *method_str = is_head ? "HEAD" : "GET";
+  const site_runtime_t *site = &sites[0];
+  char norm_host[CONFIG_MAX_HOST_LEN + 1];
+
+  if (vhost_mode) {
+    if (!config_normalize_host(req.host, norm_host, sizeof(norm_host), true)) {
+      mem_secure_zero(req.authorization, sizeof(req.authorization));
+      http_send_error(&conn, 421, NULL, is_head, server_header);
+      access_log(log_mode, client_ip, "-", 421, method_str, req.path);
+      net_conn_close(&conn);
+      return;
+    }
+    log_host = norm_host;
+
+    if (conn.tls != NULL) {
+      const char *sni = tls_conn_servername(conn.tls);
+      if (sni == NULL || strcmp(sni, norm_host) != 0) {
+        mem_secure_zero(req.authorization, sizeof(req.authorization));
+        http_send_error(&conn, 421, NULL, is_head, server_header);
+        access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
+        net_conn_close(&conn);
+        return;
+      }
+    }
+
+    site = find_site_for_host(sites, site_count, norm_host);
+    if (site == NULL) {
+      mem_secure_zero(req.authorization, sizeof(req.authorization));
+      http_send_error(&conn, 421, NULL, is_head, server_header);
+      access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
+      net_conn_close(&conn);
+      return;
+    }
+  }
+
+  if (site->is_redirect) {
+    mem_secure_zero(req.authorization, sizeof(req.authorization));
+    char location[HTTP_MAX_LOCATION];
+    int out_status = site->redirect_status;
+    if (http_build_domain_redirect(site->redirect_url, req.path, req.query, location, sizeof(location)) ==
+        0) {
+      http_send_redirect(&conn, out_status, location, server_header, false);
+    } else {
+      out_status = 400;
+      http_send_error(&conn, out_status, NULL, is_head, server_header);
+    }
+    access_log(log_mode, client_ip, log_host, out_status, method_str, req.path);
+    net_conn_close(&conn);
+    return;
+  }
 
   /* Verify Basic Auth before path resolution so unauthenticated callers cannot probe paths */
-  if (auth_store != NULL && !auth_verify_header(auth_store, req.authorization)) {
+  if (site->auth_store != NULL && !auth_verify_header(site->auth_store, req.authorization)) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
-    http_send_unauthorized(&conn, auth_realm, req.method == HTTP_METHOD_HEAD, server_header);
-    access_log(log_mode, client_ip, 401, method_str, req.path);
+    http_send_unauthorized(&conn, site->auth_realm, is_head, server_header);
+    access_log(log_mode, client_ip, log_host, 401, method_str, req.path);
     net_conn_close(&conn);
     return;
   }
   mem_secure_zero(req.authorization, sizeof(req.authorization));
 
-  if (redirects != NULL) {
+  if (site->redirects != NULL) {
     redirect_match_t rmatch;
     int rrc = redirects_match(
-        redirects, req.path, req.query[0] != '\0' ? req.query : NULL, &rmatch);
+        site->redirects, req.path, req.query[0] != '\0' ? req.query : NULL, &rmatch);
     if (rrc == 1) {
       if (rmatch.status == 410) {
         http_send_gone(
-            &conn, docroot_real, req.method == HTTP_METHOD_HEAD, server_header, auth_store != NULL);
+            &conn, site->docroot_real, is_head, server_header, site->auth_store != NULL);
       } else {
         http_send_redirect(
-            &conn, rmatch.status, rmatch.location, server_header, auth_store != NULL);
+            &conn, rmatch.status, rmatch.location, server_header, site->auth_store != NULL);
       }
-      access_log(log_mode, client_ip, rmatch.status, method_str, req.path);
+      access_log(log_mode, client_ip, log_host, rmatch.status, method_str, req.path);
       net_conn_close(&conn);
       return;
     }
     if (rrc < 0) {
-      http_send_error(&conn, 400, NULL, req.method == HTTP_METHOD_HEAD, server_header);
-      access_log(log_mode, client_ip, 400, method_str, req.path);
+      http_send_error(&conn, 400, NULL, is_head, server_header);
+      access_log(log_mode, client_ip, log_host, 400, method_str, req.path);
       net_conn_close(&conn);
       return;
     }
   }
 
-  if (search_idx != NULL && strcmp(req.path, "/search") == 0) {
-    int status = handle_search_request(&conn, &req, search_idx, server_header, auth_store != NULL);
-    access_log(log_mode, client_ip, status, method_str, req.path);
+  if (site->search_idx != NULL && strcmp(req.path, "/search") == 0) {
+    int status =
+        handle_search_request(&conn, &req, site->search_idx, server_header, site->auth_store != NULL);
+    access_log(log_mode, client_ip, log_host, status, method_str, req.path);
     net_conn_close(&conn);
     return;
   }
@@ -983,33 +1402,36 @@ static void handle_connection(int sockfd,
   char resolved_path[PATH_MAX];
   bool needs_redirect = false;
   int status = http_resolve_path(
-      docroot_real, req.path, resolved_path, sizeof(resolved_path), &needs_redirect);
+      site->docroot_real, req.path, resolved_path, sizeof(resolved_path), &needs_redirect);
 
   if (status == 301 && needs_redirect) {
     char location[HTTP_MAX_LOCATION];
     if (http_build_location(req.path, req.query, location, sizeof(location)) == 0) {
-      http_send_redirect(&conn, 301, location, server_header, auth_store != NULL);
+      http_send_redirect(&conn, 301, location, server_header, site->auth_store != NULL);
     } else {
       status = 400;
-      http_send_error(&conn, status, NULL, req.method == HTTP_METHOD_HEAD, server_header);
+      http_send_error(&conn, status, NULL, is_head, server_header);
     }
   } else if (status == 200) {
     bool is_protected_file =
-        (redirects_real != NULL && redirects_real[0] != '\0' &&
-         strcmp(resolved_path, redirects_real) == 0) ||
         (config_real != NULL && config_real[0] != '\0' && strcmp(resolved_path, config_real) == 0);
+    for (size_t i = 0; !is_protected_file && i < site_count; i++) {
+      if (sites[i].redirects_real[0] != '\0' && strcmp(resolved_path, sites[i].redirects_real) == 0) {
+        is_protected_file = true;
+      }
+    }
     if (is_protected_file) {
       status = 404;
-      http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
+      http_send_error(&conn, status, site->docroot_real, is_head, server_header);
     } else {
       status = http_serve_file(
-          &conn, resolved_path, &req, server_header, auth_store != NULL, allow_precompressed);
+          &conn, resolved_path, &req, server_header, site->auth_store != NULL, site->allow_precompressed);
     }
   } else {
-    http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
+    http_send_error(&conn, status, site->docroot_real, is_head, server_header);
   }
 
-  access_log(log_mode, client_ip, status, method_str, req.path);
+  access_log(log_mode, client_ip, log_host, status, method_str, req.path);
   net_conn_close(&conn);
 }
 
@@ -1163,9 +1585,8 @@ int main(int argc, char **argv) {
   int exit_code = EXIT_FAILURE;
   int server_sockfd = -1;
   tls_ctx_t *tls_ctx = NULL;
-  auth_store_t *auth_store = NULL;
-  search_index_t *search_idx = NULL;
-  redirect_table_t *redirects = NULL;
+  site_runtime_t *sites = NULL;
+  size_t site_count = 0;
   config_doc_t *conf_doc = NULL;
   char config_real[PATH_MAX] = "";
   bool conf_realm_set = false;
@@ -1180,7 +1601,34 @@ int main(int argc, char **argv) {
     config_apply(conf_doc, &cfg, &conf_realm_set);
   }
 
-  /* CLI flags always take precedence over bzot.conf values regardless of argument order. */
+  size_t conf_sites = config_site_count(conf_doc);
+  bool vhost_mode = (conf_sites > 0);
+
+  if (vhost_mode) {
+    const struct {
+      bool set;
+      const char *flag;
+    } site_cli[] = {
+        {cli_set_docroot, "-d"},
+        {cli_set_search, "-S"},
+        {cli_set_redirects, "-r"},
+        {cli_set_auth_file, "-A"},
+        {cli_set_auth_realm, "-R"},
+        {cli_set_precompressed, "-Z"},
+    };
+    for (size_t i = 0; i < sizeof(site_cli) / sizeof(site_cli[0]); i++) {
+      if (site_cli[i].set) {
+        fprintf(stderr,
+                "Option %s cannot be used when [site] sections are defined in '%s'; "
+                "configure it inside each [site] section instead\n",
+                site_cli[i].flag,
+                config_file);
+        goto cleanup;
+      }
+    }
+  }
+
+  /* CLI flags always take precedence over [server] values regardless of argument order. */
   if (cli_set_port) {
     cfg.port = cli_cfg.port;
   }
@@ -1225,33 +1673,98 @@ int main(int argc, char **argv) {
     cfg.log_mode = cli_cfg.log_mode;
   }
 
-  bool realm_set = conf_realm_set || cli_set_auth_realm;
-
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
     fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
     goto cleanup;
   }
-  if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
-    fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
-    goto cleanup;
+
+  if (!vhost_mode) {
+    bool realm_set = conf_realm_set || cli_set_auth_realm;
+    if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
+      fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
+      goto cleanup;
+    }
+    if (realm_set && cfg.auth_file == NULL) {
+      fprintf(stderr, "-R <realm> requires -A <auth_file>\n");
+      goto cleanup;
+    }
+    if (cfg.auth_file != NULL && !auth_validate_realm(cfg.auth_realm)) {
+      fprintf(stderr,
+              "Invalid realm: must be 1..%d printable ASCII chars without '\"' or '\\\\'\n",
+              AUTH_MAX_REALM_LEN);
+      goto cleanup;
+    }
+    if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL) {
+      fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
+      goto cleanup;
+    }
   }
-  if (realm_set && cfg.auth_file == NULL) {
-    fprintf(stderr, "-R <realm> requires -A <auth_file>\n");
-    goto cleanup;
-  }
-  if (cfg.auth_file != NULL && !auth_validate_realm(cfg.auth_realm)) {
-    fprintf(stderr,
-            "Invalid realm: must be 1..%d printable ASCII chars without '\"' or '\\\\'\n",
-            AUTH_MAX_REALM_LEN);
-    goto cleanup;
-  }
-  if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL) {
-    fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
+
+  site_count = vhost_mode ? conf_sites : 1;
+  sites = calloc(site_count, sizeof(*sites));
+  if (sites == NULL) {
     goto cleanup;
   }
 
+  size_t tls_enabled_sites = 0;
+  bool any_client_ca = (cfg.tls_client_ca != NULL);
+  if (!vhost_mode) {
+    sites[0].docroot_cfg = cfg.docroot;
+    sites[0].enable_search = cfg.enable_search;
+    sites[0].redirects_file = cfg.redirects_file;
+    sites[0].auth_file = cfg.auth_file;
+    sites[0].auth_realm = cfg.auth_realm;
+    sites[0].allow_precompressed = cfg.enable_precompressed;
+    sites[0].tls_cert = cfg.tls_cert;
+    sites[0].tls_key = cfg.tls_key;
+    sites[0].tls_client_ca = cfg.tls_client_ca;
+    if (sites[0].tls_cert != NULL) {
+      tls_enabled_sites = 1;
+    }
+  } else {
+    for (size_t i = 0; i < site_count; i++) {
+      const config_site_t *cs = config_site_at(conf_doc, i);
+      site_runtime_t *dst = &sites[i];
+      dst->host_count = cs->host_count;
+      for (size_t h = 0; h < cs->host_count; h++) {
+        dst->hosts[h] = cs->hosts[h];
+      }
+      dst->is_redirect = (cs->redirect_url != NULL);
+      dst->redirect_url = cs->redirect_url;
+      dst->redirect_status = cs->redirect_status;
+      dst->docroot_cfg = cs->docroot;
+      dst->enable_search = cs->enable_search;
+      dst->redirects_file = cs->redirects_file;
+      dst->auth_file = cs->auth_file;
+      dst->auth_realm = cs->auth_realm;
+      dst->allow_precompressed = cs->enable_precompressed;
+      dst->tls_cert = (cs->tls_cert != NULL) ? cs->tls_cert : cfg.tls_cert;
+      dst->tls_key = (cs->tls_key != NULL) ? cs->tls_key : cfg.tls_key;
+      dst->tls_client_ca = (cs->tls_client_ca != NULL) ? cs->tls_client_ca : cfg.tls_client_ca;
+      if (dst->tls_cert != NULL) {
+        tls_enabled_sites++;
+      }
+      if (dst->tls_client_ca != NULL) {
+        any_client_ca = true;
+      }
+    }
+    if (tls_enabled_sites > 0 && tls_enabled_sites < site_count) {
+      fprintf(stderr,
+              "Cannot mix HTTP and HTTPS across [site] sections; enable TLS on all sites or none\n");
+      goto cleanup;
+    }
+    if (tls_enabled_sites == 0 && any_client_ca) {
+      fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
+      goto cleanup;
+    }
+  }
+
+  bool use_tls = (tls_enabled_sites == site_count);
+
   if (inspect_mode) {
-    exit_code = run_inspect_mode(&cfg, config_file, config_real, inspect_test);
+    exit_code = vhost_mode ? run_inspect_vhosts(
+                                 &cfg, config_file, config_real, sites, site_count, use_tls, inspect_test)
+                           : run_inspect_mode(&cfg, config_file, config_real, inspect_test);
     goto cleanup;
   }
 
@@ -1264,26 +1777,47 @@ int main(int argc, char **argv) {
 
   const char *server_header = cfg.send_server_header ? cfg.server_identity : NULL;
 
-  char docroot_real[PATH_MAX];
-  if (!resolve_docroot(cfg.docroot, docroot_real, false)) {
-    goto cleanup;
+  for (size_t i = 0; i < site_count; i++) {
+    if (!sites[i].is_redirect && !resolve_docroot(sites[i].docroot_cfg, sites[i].docroot_real, false)) {
+      goto cleanup;
+    }
   }
 
   /*
    * Load TLS cert/private key and Basic Auth credentials before dropping
    * privileges, since both files are typically mode 0600 owned by root.
    */
-  if (cfg.tls_cert != NULL) {
-    tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key, cfg.tls_client_ca);
-    if (tls_ctx == NULL) {
-      goto cleanup;
+  if (use_tls) {
+    if (vhost_mode) {
+      tls_ctx = tls_init_sni(cfg.tls_cert, cfg.tls_key, cfg.tls_client_ca);
+      if (tls_ctx == NULL) {
+        goto cleanup;
+      }
+      for (size_t i = 0; i < site_count; i++) {
+        for (size_t h = 0; h < sites[i].host_count; h++) {
+          if (!tls_add_sni_host(tls_ctx,
+                                sites[i].hosts[h],
+                                sites[i].tls_cert,
+                                sites[i].tls_key,
+                                sites[i].tls_client_ca)) {
+            goto cleanup;
+          }
+        }
+      }
+    } else {
+      tls_ctx = tls_init(sites[0].tls_cert, sites[0].tls_key, sites[0].tls_client_ca);
+      if (tls_ctx == NULL) {
+        goto cleanup;
+      }
     }
   }
 
-  if (cfg.auth_file != NULL) {
-    auth_store = auth_load(cfg.auth_file);
-    if (auth_store == NULL) {
-      goto cleanup;
+  for (size_t i = 0; i < site_count; i++) {
+    if (!sites[i].is_redirect && sites[i].auth_file != NULL) {
+      sites[i].auth_store = auth_load(sites[i].auth_file);
+      if (sites[i].auth_store == NULL) {
+        goto cleanup;
+      }
     }
   }
 
@@ -1329,52 +1863,81 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
 
-  if (cfg.enable_search) {
-    search_idx = search_build_index(docroot_real);
-    if (search_idx == NULL) {
-      fprintf(stderr, "Failed to build search index for '%s'\n", docroot_real);
-      goto cleanup;
+  for (size_t i = 0; i < site_count; i++) {
+    site_runtime_t *s = &sites[i];
+    if (s->is_redirect) {
+      continue;
     }
-    warn_if_search_shadowed(docroot_real);
+    if (s->enable_search) {
+      s->search_idx = search_build_index(s->docroot_real);
+      if (s->search_idx == NULL) {
+        fprintf(stderr, "Failed to build search index for '%s'\n", s->docroot_real);
+        goto cleanup;
+      }
+      warn_if_search_shadowed(s->docroot_real);
+    }
+    /*
+     * Load redirects after privilege drop so startup and SIGHUP reloads run
+     * with identical permissions. Load before realpath() so O_NOFOLLOW rejects
+     * symlinks first.
+     */
+    if (s->redirects_file != NULL) {
+      s->redirects = redirects_load(s->redirects_file);
+      if (s->redirects == NULL) {
+        goto cleanup;
+      }
+      if (realpath(s->redirects_file, s->redirects_real) == NULL) {
+        s->redirects_real[0] = '\0';
+      }
+    }
   }
 
-  /*
-   * Load redirects after privilege drop so startup and SIGHUP reloads run
-   * with identical permissions. Load before realpath() so O_NOFOLLOW rejects
-   * symlinks first.
-   */
-  char redirects_real[PATH_MAX] = "";
-  if (cfg.redirects_file != NULL) {
-    redirects = redirects_load(cfg.redirects_file);
-    if (redirects == NULL) {
-      goto cleanup;
+  if (!vhost_mode) {
+    printf("bzot %s serving %s on %s://%s:%d%s%s...\n",
+           BZOT_VERSION,
+           sites[0].docroot_real,
+           tls_ctx ? "https" : "http",
+           cfg.bind_addr,
+           cfg.port,
+           sites[0].tls_client_ca ? " (client certificates required)" : "",
+           sites[0].auth_store ? " (basic auth enabled)" : "");
+    if (sites[0].search_idx != NULL) {
+      printf("Search index ready: %zu docs, %zu terms\n",
+             search_doc_count(sites[0].search_idx),
+             search_term_count(sites[0].search_idx));
     }
-    if (realpath(cfg.redirects_file, redirects_real) == NULL) {
-      redirects_real[0] = '\0';
+    if (sites[0].redirects != NULL) {
+      redirects_stats_t rst;
+      redirects_get_stats(sites[0].redirects, &rst);
+      printf("Redirects loaded: %zu rules (%zu exact, %zu splat, %zu gone)\n",
+             rst.total_rules,
+             rst.exact_rules,
+             rst.splat_rules,
+             rst.gone_rules);
     }
-  }
-
-  printf("bzot %s serving %s on %s://%s:%d%s%s...\n",
-         BZOT_VERSION,
-         docroot_real,
-         tls_ctx ? "https" : "http",
-         cfg.bind_addr,
-         cfg.port,
-         cfg.tls_client_ca ? " (client certificates required)" : "",
-         auth_store ? " (basic auth enabled)" : "");
-  if (search_idx != NULL) {
-    printf("Search index ready: %zu docs, %zu terms\n",
-           search_doc_count(search_idx),
-           search_term_count(search_idx));
-  }
-  if (redirects != NULL) {
-    redirects_stats_t rst;
-    redirects_get_stats(redirects, &rst);
-    printf("Redirects loaded: %zu rules (%zu exact, %zu splat, %zu gone)\n",
-           rst.total_rules,
-           rst.exact_rules,
-           rst.splat_rules,
-           rst.gone_rules);
+  } else {
+    printf("bzot %s serving %zu virtual host(s) on %s://%s:%d...\n",
+           BZOT_VERSION,
+           site_count,
+           tls_ctx ? "https" : "http",
+           cfg.bind_addr,
+           cfg.port);
+    for (size_t i = 0; i < site_count; i++) {
+      const site_runtime_t *s = &sites[i];
+      printf("  [%s", s->hosts[0]);
+      for (size_t h = 1; h < s->host_count; h++) {
+        printf(" %s", s->hosts[h]);
+      }
+      if (s->is_redirect) {
+        printf("] -> %d %s\n", s->redirect_status, s->redirect_url);
+      } else {
+        printf("] -> %s%s%s%s\n",
+               s->docroot_real,
+               s->search_idx ? " (+search)" : "",
+               s->redirects ? " (+redirects)" : "",
+               s->auth_store ? " (+auth)" : "");
+      }
+    }
   }
   fflush(stdout);
 
@@ -1386,40 +1949,61 @@ int main(int argc, char **argv) {
   while (running) {
     if (reload_index) {
       reload_index = 0;
-      if (cfg.enable_search) {
-        search_index_t *next_idx = search_build_index(docroot_real);
-        if (next_idx != NULL) {
-          search_free(search_idx);
-          search_idx = next_idx;
-          search_stats_t st;
-          search_get_stats(search_idx, &st);
-          printf("Search index reloaded: %zu docs, %zu terms (%.2f ms)\n",
-                 st.doc_count,
-                 st.term_count,
-                 st.build_ms);
-          fflush(stdout);
-        } else {
-          fprintf(stderr,
-                  "Failed to reload search index for '%s'; keeping previous index\n",
-                  docroot_real);
+      for (size_t i = 0; i < site_count; i++) {
+        site_runtime_t *s = &sites[i];
+        if (s->is_redirect) {
+          continue;
         }
-      }
-      if (cfg.redirects_file != NULL) {
-        redirect_table_t *next_redirects = redirects_load(cfg.redirects_file);
-        if (next_redirects != NULL) {
-          redirects_free(redirects);
-          redirects = next_redirects;
-          if (realpath(cfg.redirects_file, redirects_real) == NULL) {
-            redirects_real[0] = '\0';
+        if (s->enable_search) {
+          search_index_t *next_idx = search_build_index(s->docroot_real);
+          if (next_idx != NULL) {
+            search_free(s->search_idx);
+            s->search_idx = next_idx;
+            search_stats_t st;
+            search_get_stats(s->search_idx, &st);
+            if (vhost_mode) {
+              printf("[%s] Search index reloaded: %zu docs, %zu terms (%.2f ms)\n",
+                     s->hosts[0],
+                     st.doc_count,
+                     st.term_count,
+                     st.build_ms);
+            } else {
+              printf("Search index reloaded: %zu docs, %zu terms (%.2f ms)\n",
+                     st.doc_count,
+                     st.term_count,
+                     st.build_ms);
+            }
+            fflush(stdout);
+          } else {
+            fprintf(stderr,
+                    "Failed to reload search index for '%s'; keeping previous index\n",
+                    s->docroot_real);
           }
-          redirects_stats_t rst;
-          redirects_get_stats(redirects, &rst);
-          printf("Redirects reloaded: %zu rules (%.2f ms)\n", rst.total_rules, rst.load_ms);
-          fflush(stdout);
-        } else {
-          fprintf(stderr,
-                  "Failed to reload redirects file '%s'; keeping previous rules\n",
-                  cfg.redirects_file);
+        }
+        if (s->redirects_file != NULL) {
+          redirect_table_t *next_redirects = redirects_load(s->redirects_file);
+          if (next_redirects != NULL) {
+            redirects_free(s->redirects);
+            s->redirects = next_redirects;
+            if (realpath(s->redirects_file, s->redirects_real) == NULL) {
+              s->redirects_real[0] = '\0';
+            }
+            redirects_stats_t rst;
+            redirects_get_stats(s->redirects, &rst);
+            if (vhost_mode) {
+              printf("[%s] Redirects reloaded: %zu rules (%.2f ms)\n",
+                     s->hosts[0],
+                     rst.total_rules,
+                     rst.load_ms);
+            } else {
+              printf("Redirects reloaded: %zu rules (%.2f ms)\n", rst.total_rules, rst.load_ms);
+            }
+            fflush(stdout);
+          } else {
+            fprintf(stderr,
+                    "Failed to reload redirects file '%s'; keeping previous rules\n",
+                    s->redirects_file);
+          }
         }
       }
     }
@@ -1479,7 +2063,7 @@ int main(int argc, char **argv) {
         net_set_timeouts(client_sockfd, 2);
         http_send_error(&busy_conn, 503, NULL, false, server_header);
       }
-      access_log(cfg.log_mode, client_ip, 503, NULL, NULL);
+      access_log(cfg.log_mode, client_ip, vhost_mode ? "-" : NULL, 503, NULL, NULL);
       close(client_sockfd);
       continue;
     }
@@ -1498,16 +2082,12 @@ int main(int argc, char **argv) {
       close(server_sockfd);
       handle_connection(client_sockfd,
                         client_ip,
-                        docroot_real,
+                        sites,
+                        site_count,
+                        vhost_mode,
                         server_header,
                         tls_ctx,
-                        auth_store,
-                        cfg.auth_realm,
-                        redirects,
-                        redirects_real,
                         config_real,
-                        search_idx,
-                        cfg.enable_precompressed,
                         cfg.log_mode);
       _exit(0);
     } else {
@@ -1518,16 +2098,12 @@ int main(int argc, char **argv) {
 #else
     handle_connection(client_sockfd,
                       client_ip,
-                      docroot_real,
+                      sites,
+                      site_count,
+                      vhost_mode,
                       server_header,
                       tls_ctx,
-                      auth_store,
-                      cfg.auth_realm,
-                      redirects,
-                      redirects_real,
                       config_real,
-                      search_idx,
-                      cfg.enable_precompressed,
                       cfg.log_mode);
 #endif
   }
@@ -1536,12 +2112,10 @@ int main(int argc, char **argv) {
   puts("bzot shutting down.");
 
 cleanup:
-  redirects_free(redirects);
-  search_free(search_idx);
+  free_runtime_sites(sites, site_count);
   if (server_sockfd >= 0) {
     close(server_sockfd);
   }
-  auth_free(auth_store);
   tls_shutdown(tls_ctx);
   config_free(conf_doc);
   return exit_code;

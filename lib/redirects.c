@@ -76,23 +76,6 @@ static bool is_splat_safe(unsigned char c) {
   return strchr("-._~/", c) != NULL && c != '\0';
 }
 
-/* Checks whether dest begins with http:// or https:// followed by a non-empty host char. */
-static bool is_valid_http_url(const char *dest) {
-  size_t prefix_len = 0;
-  if (strncmp(dest, "http://", 7) == 0) {
-    prefix_len = 7;
-  } else if (strncmp(dest, "https://", 8) == 0) {
-    prefix_len = 8;
-  } else {
-    return false;
-  }
-  unsigned char h = (unsigned char)dest[prefix_len];
-  if (h == '\0' || h == '/' || h == '?' || h == '#' || is_ctl_or_del(h)) {
-    return false;
-  }
-  return true;
-}
-
 /* Parses status token; accepts strictly 301, 302, 307, 308, or 410. */
 static int parse_status_token(const char *tok) {
   if (strcmp(tok, "301") == 0) {
@@ -297,7 +280,7 @@ static bool parse_rule_line(redirect_table_t *tbl,
         return false;
       }
       is_root_rel = true;
-    } else if (!is_valid_http_url(dest)) {
+    } else if (!http_is_valid_http_url(dest)) {
       fprintf(stderr,
               "Error: %s:%zu: destination '%s' must start with '/', 'http://', or 'https://'\n",
               source_name,

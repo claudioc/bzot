@@ -1,6 +1,6 @@
 /**
  * Bzot - The HTTP Server that searches
- * lib/tls.c: OpenSSL-backed TLS implementation encapsulated behind lib/tls.h.
+ * lib/tls.c: OpenSSL-backed TLS & SNI implementation encapsulated behind lib/tls.h.
  *            When compiled without BZOT_USE_TLS (make TLS=0), compiles no-op
  *            stubs with zero OpenSSL headers or library dependencies.
  *
@@ -28,16 +28,38 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
-struct tls_ctx {
+typedef struct {
+  char *cert_path;
+  char *key_path;
+  char *ca_path;
   SSL_CTX *ssl_ctx;
+} tls_ctx_entry_t;
+
+typedef struct {
+  char *hostname;
+  SSL_CTX *ssl_ctx;
+} tls_sni_host_t;
+
+struct tls_ctx {
+  SSL_CTX *default_ssl_ctx;
+  bool sni_enabled;
+  tls_ctx_entry_t *entries;
+  size_t entry_count;
+  size_t entry_cap;
+  tls_sni_host_t *hosts;
+  size_t host_count;
+  size_t host_cap;
 };
 
 struct tls_conn {
   SSL *ssl;
+  char servername[256];
 };
 
 bool tls_is_supported(void) {
@@ -56,7 +78,18 @@ static void tls_library_setup(void) {
   }
 }
 
-tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path) {
+/* Compares two optional path strings safely (both NULL is equal). */
+static bool opt_str_eq(const char *a, const char *b) {
+  if (a == NULL || b == NULL) {
+    return a == b;
+  }
+  return strcmp(a, b) == 0;
+}
+
+/* Builds one hardened TLS 1.2+ OpenSSL SSL_CTX from PEM files. */
+static SSL_CTX *create_ssl_ctx(const char *cert_path,
+                               const char *key_path,
+                               const char *client_ca_path) {
   if (cert_path == NULL || key_path == NULL) {
     return NULL;
   }
@@ -128,29 +161,190 @@ tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *cli
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
   }
 
-  tls_ctx_t *ctx = malloc(sizeof(*ctx));
-  if (ctx == NULL) {
+  return ssl_ctx;
+}
+
+/* Reuses an existing SSL_CTX for matching (cert, key, ca) paths or creates a new one. */
+static SSL_CTX *get_or_create_ctx(tls_ctx_t *ctx,
+                                  const char *cert_path,
+                                  const char *key_path,
+                                  const char *client_ca_path) {
+  for (size_t i = 0; i < ctx->entry_count; i++) {
+    const tls_ctx_entry_t *e = &ctx->entries[i];
+    if (opt_str_eq(e->cert_path, cert_path) && opt_str_eq(e->key_path, key_path) &&
+        opt_str_eq(e->ca_path, client_ca_path)) {
+      return e->ssl_ctx;
+    }
+  }
+
+  if (ctx->entry_count == ctx->entry_cap) {
+    size_t new_cap = (ctx->entry_cap == 0) ? 4 : ctx->entry_cap * 2;
+    tls_ctx_entry_t *grown = realloc(ctx->entries, new_cap * sizeof(*grown));
+    if (grown == NULL) {
+      return NULL;
+    }
+    ctx->entries = grown;
+    ctx->entry_cap = new_cap;
+  }
+
+  SSL_CTX *ssl_ctx = create_ssl_ctx(cert_path, key_path, client_ca_path);
+  if (ssl_ctx == NULL) {
+    return NULL;
+  }
+
+  char *cert_copy = strdup(cert_path);
+  char *key_copy = strdup(key_path);
+  char *ca_copy = (client_ca_path != NULL) ? strdup(client_ca_path) : NULL;
+  if (cert_copy == NULL || key_copy == NULL || (client_ca_path != NULL && ca_copy == NULL)) {
+    free(cert_copy);
+    free(key_copy);
+    free(ca_copy);
     SSL_CTX_free(ssl_ctx);
     return NULL;
   }
-  ctx->ssl_ctx = ssl_ctx;
+
+  tls_ctx_entry_t *slot = &ctx->entries[ctx->entry_count++];
+  slot->cert_path = cert_copy;
+  slot->key_path = key_copy;
+  slot->ca_path = ca_copy;
+  slot->ssl_ctx = ssl_ctx;
+  return ssl_ctx;
+}
+
+/* OpenSSL SNI callback: selects the per-host SSL_CTX or aborts unknown SNI names. */
+static int sni_servername_cb(SSL *ssl, int *al, void *arg) {
+  tls_ctx_t *ctx = (tls_ctx_t *)arg;
+  const char *srv = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  if (ctx == NULL || srv == NULL || srv[0] == '\0') {
+    if (al != NULL) {
+      *al = SSL_AD_UNRECOGNIZED_NAME;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+
+  for (size_t i = 0; i < ctx->host_count; i++) {
+    if (strcasecmp(srv, ctx->hosts[i].hostname) == 0) {
+      SSL_CTX *target = ctx->hosts[i].ssl_ctx;
+      SSL_set_SSL_CTX(ssl, target);
+      /* SSL_set_SSL_CTX does not copy verify_mode to the active SSL handle. */
+      SSL_set_verify(ssl, SSL_CTX_get_verify_mode(target), SSL_CTX_get_verify_callback(target));
+      return SSL_TLSEXT_ERR_OK;
+    }
+  }
+
+  if (al != NULL) {
+    *al = SSL_AD_UNRECOGNIZED_NAME;
+  }
+  return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *client_ca_path) {
+  if (cert_path == NULL || key_path == NULL) {
+    return NULL;
+  }
+
+  tls_ctx_t *ctx = calloc(1, sizeof(*ctx));
+  if (ctx == NULL) {
+    return NULL;
+  }
+
+  SSL_CTX *ssl_ctx = get_or_create_ctx(ctx, cert_path, key_path, client_ca_path);
+  if (ssl_ctx == NULL) {
+    tls_shutdown(ctx);
+    return NULL;
+  }
+  ctx->default_ssl_ctx = ssl_ctx;
   return ctx;
+}
+
+tls_ctx_t *tls_init_sni(const char *default_cert,
+                        const char *default_key,
+                        const char *default_client_ca) {
+  tls_library_setup();
+  tls_ctx_t *ctx = calloc(1, sizeof(*ctx));
+  if (ctx == NULL) {
+    return NULL;
+  }
+  ctx->sni_enabled = true;
+
+  if (default_cert != NULL || default_key != NULL) {
+    SSL_CTX *ssl_ctx = get_or_create_ctx(ctx, default_cert, default_key, default_client_ca);
+    if (ssl_ctx == NULL) {
+      tls_shutdown(ctx);
+      return NULL;
+    }
+    ctx->default_ssl_ctx = ssl_ctx;
+    SSL_CTX_set_tlsext_servername_callback(ctx->default_ssl_ctx, sni_servername_cb);
+    SSL_CTX_set_tlsext_servername_arg(ctx->default_ssl_ctx, ctx);
+  }
+  return ctx;
+}
+
+bool tls_add_sni_host(tls_ctx_t *ctx,
+                      const char *hostname,
+                      const char *cert_path,
+                      const char *key_path,
+                      const char *client_ca_path) {
+  if (ctx == NULL || !ctx->sni_enabled || hostname == NULL || hostname[0] == '\0' ||
+      cert_path == NULL || key_path == NULL) {
+    return false;
+  }
+
+  SSL_CTX *ssl_ctx = get_or_create_ctx(ctx, cert_path, key_path, client_ca_path);
+  if (ssl_ctx == NULL) {
+    return false;
+  }
+
+  if (ctx->host_count == ctx->host_cap) {
+    size_t new_cap = (ctx->host_cap == 0) ? 8 : ctx->host_cap * 2;
+    tls_sni_host_t *grown = realloc(ctx->hosts, new_cap * sizeof(*grown));
+    if (grown == NULL) {
+      return false;
+    }
+    ctx->hosts = grown;
+    ctx->host_cap = new_cap;
+  }
+
+  char *host_copy = strdup(hostname);
+  if (host_copy == NULL) {
+    return false;
+  }
+  ctx->hosts[ctx->host_count].hostname = host_copy;
+  ctx->hosts[ctx->host_count].ssl_ctx = ssl_ctx;
+  ctx->host_count++;
+
+  if (ctx->default_ssl_ctx == NULL) {
+    ctx->default_ssl_ctx = ssl_ctx;
+    SSL_CTX_set_tlsext_servername_callback(ctx->default_ssl_ctx, sni_servername_cb);
+    SSL_CTX_set_tlsext_servername_arg(ctx->default_ssl_ctx, ctx);
+  }
+  return true;
 }
 
 void tls_shutdown(tls_ctx_t *ctx) {
   if (ctx == NULL) {
     return;
   }
-  SSL_CTX_free(ctx->ssl_ctx);
+  for (size_t i = 0; i < ctx->host_count; i++) {
+    free(ctx->hosts[i].hostname);
+  }
+  free(ctx->hosts);
+  for (size_t i = 0; i < ctx->entry_count; i++) {
+    SSL_CTX_free(ctx->entries[i].ssl_ctx);
+    free(ctx->entries[i].cert_path);
+    free(ctx->entries[i].key_path);
+    free(ctx->entries[i].ca_path);
+  }
+  free(ctx->entries);
   free(ctx);
 }
 
 tls_conn_t *tls_accept(tls_ctx_t *ctx, int sockfd) {
-  if (ctx == NULL) {
+  if (ctx == NULL || ctx->default_ssl_ctx == NULL) {
     return NULL;
   }
 
-  SSL *ssl = SSL_new(ctx->ssl_ctx);
+  SSL *ssl = SSL_new(ctx->default_ssl_ctx);
   if (ssl == NULL) {
     return NULL;
   }
@@ -165,14 +359,41 @@ tls_conn_t *tls_accept(tls_ctx_t *ctx, int sockfd) {
     return NULL;
   }
 
-  tls_conn_t *conn = malloc(sizeof(*conn));
+  tls_conn_t *conn = calloc(1, sizeof(*conn));
   if (conn == NULL) {
     SSL_shutdown(ssl);
     SSL_free(ssl);
     return NULL;
   }
+
+  if (ctx->sni_enabled) {
+    const char *srv = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (srv == NULL || srv[0] == '\0' || strlen(srv) >= sizeof(conn->servername)) {
+      free(conn);
+      SSL_shutdown(ssl);
+      SSL_free(ssl);
+      return NULL;
+    }
+    size_t i = 0;
+    for (; srv[i] != '\0'; i++) {
+      unsigned char c = (unsigned char)srv[i];
+      if (c >= 'A' && c <= 'Z') {
+        c = (unsigned char)(c + ('a' - 'A'));
+      }
+      conn->servername[i] = (char)c;
+    }
+    conn->servername[i] = '\0';
+  }
+
   conn->ssl = ssl;
   return conn;
+}
+
+const char *tls_conn_servername(const tls_conn_t *conn) {
+  if (conn == NULL || conn->servername[0] == '\0') {
+    return NULL;
+  }
+  return conn->servername;
 }
 
 ssize_t tls_read(tls_conn_t *conn, void *buf, size_t len) {
@@ -245,6 +466,34 @@ tls_ctx_t *tls_init(const char *cert_path, const char *key_path, const char *cli
   (void)key_path;
   (void)client_ca_path;
   fprintf(stderr, "TLS support is not compiled in (rebuild with TLS=1)\n");
+  return NULL;
+}
+
+tls_ctx_t *tls_init_sni(const char *default_cert,
+                        const char *default_key,
+                        const char *default_client_ca) {
+  (void)default_cert;
+  (void)default_key;
+  (void)default_client_ca;
+  fprintf(stderr, "TLS support is not compiled in (rebuild with TLS=1)\n");
+  return NULL;
+}
+
+bool tls_add_sni_host(tls_ctx_t *ctx,
+                      const char *hostname,
+                      const char *cert_path,
+                      const char *key_path,
+                      const char *client_ca_path) {
+  (void)ctx;
+  (void)hostname;
+  (void)cert_path;
+  (void)key_path;
+  (void)client_ca_path;
+  return false;
+}
+
+const char *tls_conn_servername(const tls_conn_t *conn) {
+  (void)conn;
   return NULL;
 }
 

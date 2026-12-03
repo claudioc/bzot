@@ -1,6 +1,7 @@
 /**
  * Bzot - The HTTP Server that searches
- * lib/config.c: Strict fail-fast INI configuration parser for bzot [server] settings.
+ * lib/config.c: Strict fail-fast INI configuration parser for bzot [server]
+ *               and [site <host>] settings.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -24,6 +25,7 @@
 #include "config.h"
 #include "auth.h"
 #include "fs.h"
+#include "http.h"
 
 #include <arpa/inet.h>
 #include <limits.h>
@@ -51,60 +53,87 @@ typedef enum {
   CONFIG_KEY_REDIRECTS,
   CONFIG_KEY_PRECOMPRESSED,
   CONFIG_KEY_LOG,
+  CONFIG_KEY_REDIRECT,
+  CONFIG_KEY_REDIRECT_STATUS,
   CONFIG_KEY_COUNT
 } config_key_id_t;
 
-struct config_doc {
+#define KEY_SCOPE_SERVER (1u << 0)
+#define KEY_SCOPE_SITE (1u << 1)
+#define KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS (1u << 2)
+
+typedef struct {
+  const char *name;
+  config_key_id_t id;
+  unsigned int scopes;
+} config_key_spec_t;
+
+static const config_key_spec_t CONFIG_KEY_SPECS[] = {
+    {"port", CONFIG_KEY_PORT, KEY_SCOPE_SERVER},
+    {"bind", CONFIG_KEY_BIND, KEY_SCOPE_SERVER},
+    {"docroot", CONFIG_KEY_DOCROOT, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"server", CONFIG_KEY_SERVER, KEY_SCOPE_SERVER},
+    {"tls_cert", CONFIG_KEY_TLS_CERT, KEY_SCOPE_SERVER | KEY_SCOPE_SITE},
+    {"tls_key", CONFIG_KEY_TLS_KEY, KEY_SCOPE_SERVER | KEY_SCOPE_SITE},
+    {"tls_client_ca", CONFIG_KEY_TLS_CLIENT_CA, KEY_SCOPE_SERVER | KEY_SCOPE_SITE},
+    {"auth_file", CONFIG_KEY_AUTH_FILE, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"auth_realm", CONFIG_KEY_AUTH_REALM, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"user", CONFIG_KEY_USER, KEY_SCOPE_SERVER},
+    {"search", CONFIG_KEY_SEARCH, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"redirects", CONFIG_KEY_REDIRECTS, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"precompressed", CONFIG_KEY_PRECOMPRESSED, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"log", CONFIG_KEY_LOG, KEY_SCOPE_SERVER},
+    {"redirect", CONFIG_KEY_REDIRECT, KEY_SCOPE_SITE},
+    {"redirect_status", CONFIG_KEY_REDIRECT_STATUS, KEY_SCOPE_SITE},
+};
+
+typedef enum {
+  SEC_NONE = 0,
+  SEC_SERVER,
+  SEC_SITE
+} section_kind_t;
+
+typedef struct {
+  config_site_t view;
   uint32_t seen_keys;
-  bool seen_server_section;
-  int port;
-  char *bind_addr;
+  char *hosts[CONFIG_MAX_SITE_HOSTS];
   char *docroot;
-  bool send_server_header;
-  char *server_identity;
+  char *redirect_url;
+  char *redirects_file;
+  char *auth_file;
+  char *auth_realm;
   char *tls_cert;
   char *tls_key;
   char *tls_client_ca;
-  char *auth_file;
-  char *auth_realm;
+} site_entry_t;
+
+struct config_doc {
+  section_kind_t current_sec;
+  bool seen_server_section;
+  int port;
+  char *bind_addr;
+  bool send_server_header;
+  char *server_identity;
   char *user;
-  bool search;
-  char *redirects;
-  bool precompressed;
   log_mode_t log_mode;
+  site_entry_t server_site;
+  site_entry_t *sites;
+  size_t site_count;
+  size_t site_cap;
 };
 
 static bool is_ows(char c) {
   return c == ' ' || c == '\t';
 }
 
-/* Looks up a recognized [server] key name, or returns CONFIG_KEY_COUNT if unknown. */
-static config_key_id_t lookup_key(const char *key) {
-  static const struct {
-    const char *name;
-    config_key_id_t id;
-  } keys[] = {
-      {"port", CONFIG_KEY_PORT},
-      {"bind", CONFIG_KEY_BIND},
-      {"docroot", CONFIG_KEY_DOCROOT},
-      {"server", CONFIG_KEY_SERVER},
-      {"tls_cert", CONFIG_KEY_TLS_CERT},
-      {"tls_key", CONFIG_KEY_TLS_KEY},
-      {"tls_client_ca", CONFIG_KEY_TLS_CLIENT_CA},
-      {"auth_file", CONFIG_KEY_AUTH_FILE},
-      {"auth_realm", CONFIG_KEY_AUTH_REALM},
-      {"user", CONFIG_KEY_USER},
-      {"search", CONFIG_KEY_SEARCH},
-      {"redirects", CONFIG_KEY_REDIRECTS},
-      {"precompressed", CONFIG_KEY_PRECOMPRESSED},
-      {"log", CONFIG_KEY_LOG},
-  };
-  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-    if (strcmp(key, keys[i].name) == 0) {
-      return keys[i].id;
+/* Looks up a recognized config key spec, or returns NULL if unknown. */
+static const config_key_spec_t *lookup_key_spec(const char *key) {
+  for (size_t i = 0; i < sizeof(CONFIG_KEY_SPECS) / sizeof(CONFIG_KEY_SPECS[0]); i++) {
+    if (strcmp(key, CONFIG_KEY_SPECS[i].name) == 0) {
+      return &CONFIG_KEY_SPECS[i];
     }
   }
-  return CONFIG_KEY_COUNT;
+  return NULL;
 }
 
 /* Resolves val relative to base_dir when val is not absolute; returns heap-allocated string. */
@@ -207,6 +236,59 @@ const char *config_log_mode_name(log_mode_t mode) {
   return "anon";
 }
 
+bool config_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port) {
+  if (raw == NULL || raw[0] == '\0' || out == NULL || out_size == 0) {
+    return false;
+  }
+
+  size_t host_len = 0;
+  const char *colon = strchr(raw, ':');
+  if (colon != NULL) {
+    if (!allow_port || strchr(colon + 1, ':') != NULL) {
+      return false;
+    }
+    int port = 0;
+    if (!config_parse_port(colon + 1, &port)) {
+      return false;
+    }
+    host_len = (size_t)(colon - raw);
+  } else {
+    host_len = strlen(raw);
+  }
+
+  if (host_len == 0 || host_len > CONFIG_MAX_HOST_LEN || host_len >= out_size) {
+    return false;
+  }
+
+  bool label_start = true;
+  for (size_t i = 0; i < host_len; i++) {
+    unsigned char c = (unsigned char)raw[i];
+    if (c == '.') {
+      if (label_start || i + 1 == host_len || raw[i - 1] == '-') {
+        return false;
+      }
+      out[i] = '.';
+      label_start = true;
+      continue;
+    }
+    if (c >= 'A' && c <= 'Z') {
+      c = (unsigned char)(c + ('a' - 'A'));
+    } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+      return false;
+    }
+    if (c == '-' && label_start) {
+      return false;
+    }
+    out[i] = (char)c;
+    label_start = false;
+  }
+  if (raw[host_len - 1] == '-') {
+    return false;
+  }
+  out[host_len] = '\0';
+  return true;
+}
+
 /* Parses a strict boolean token ("true" or "false"); returns false on invalid tokens. */
 static bool parse_bool_value(const char *val, bool *out) {
   if (strcmp(val, "true") == 0) {
@@ -306,26 +388,216 @@ static bool parse_value_slice(const char *raw,
   return true;
 }
 
-/* Validates and stores a parsed key/value pair into doc. */
+/* Initializes default runtime values for a site_entry_t before parsing keys. */
+static void init_site_entry(site_entry_t *site) {
+  memset(site, 0, sizeof(*site));
+  site->view.enable_precompressed = true;
+  site->view.auth_realm = "Restricted";
+  site->view.redirect_status = 301;
+}
+
+/* Frees heap-allocated members of one site_entry_t (not the struct itself). */
+static void free_site_entry(site_entry_t *site) {
+  for (size_t i = 0; i < site->view.host_count; i++) {
+    free(site->hosts[i]);
+  }
+  free(site->docroot);
+  free(site->redirect_url);
+  free(site->redirects_file);
+  free(site->auth_file);
+  free(site->auth_realm);
+  free(site->tls_cert);
+  free(site->tls_key);
+  free(site->tls_client_ca);
+}
+
+/* Validates and stores a site/shared key/value pair into target_site. */
+static bool assign_site_key(site_entry_t *site,
+                            config_key_id_t kid,
+                            const char *val,
+                            const char *base_dir,
+                            size_t line_no,
+                            const char *src_name) {
+  switch (kid) {
+    case CONFIG_KEY_DOCROOT:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: docroot cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->docroot = resolve_config_path(base_dir, val);
+      site->view.docroot = site->docroot;
+      return site->docroot != NULL;
+    case CONFIG_KEY_REDIRECT: {
+      if (!http_is_valid_http_url(val)) {
+        fprintf(stderr,
+                "%s:%zu: redirect '%s' must start with 'http://' or 'https://' followed by a host\n",
+                src_name,
+                line_no,
+                val);
+        return false;
+      }
+      for (const char *p = val; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7F || c == '?' || c == '#') {
+          fprintf(stderr,
+                  "%s:%zu: redirect '%s' must not contain whitespace, control chars, '?', or '#'\n",
+                  src_name,
+                  line_no,
+                  val);
+          return false;
+        }
+      }
+      size_t rlen = strlen(val);
+      while (rlen > 0 && val[rlen - 1] == '/') {
+        rlen--;
+      }
+      char *copy = malloc(rlen + 1);
+      if (copy == NULL) {
+        return false;
+      }
+      memcpy(copy, val, rlen);
+      copy[rlen] = '\0';
+      if (!http_is_valid_http_url(copy)) {
+        free(copy);
+        fprintf(stderr, "%s:%zu: invalid redirect base URL '%s'\n", src_name, line_no, val);
+        return false;
+      }
+      site->redirect_url = copy;
+      site->view.redirect_url = copy;
+      return true;
+    }
+    case CONFIG_KEY_REDIRECT_STATUS:
+      if (strcmp(val, "301") == 0) {
+        site->view.redirect_status = 301;
+      } else if (strcmp(val, "302") == 0) {
+        site->view.redirect_status = 302;
+      } else if (strcmp(val, "307") == 0) {
+        site->view.redirect_status = 307;
+      } else if (strcmp(val, "308") == 0) {
+        site->view.redirect_status = 308;
+      } else {
+        fprintf(stderr,
+                "%s:%zu: invalid redirect_status '%s' (expected 301, 302, 307, or 308)\n",
+                src_name,
+                line_no,
+                val);
+        return false;
+      }
+      return true;
+    case CONFIG_KEY_TLS_CERT:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: tls_cert cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->tls_cert = resolve_config_path(base_dir, val);
+      site->view.tls_cert = site->tls_cert;
+      return site->tls_cert != NULL;
+    case CONFIG_KEY_TLS_KEY:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: tls_key cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->tls_key = resolve_config_path(base_dir, val);
+      site->view.tls_key = site->tls_key;
+      return site->tls_key != NULL;
+    case CONFIG_KEY_TLS_CLIENT_CA:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: tls_client_ca cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->tls_client_ca = resolve_config_path(base_dir, val);
+      site->view.tls_client_ca = site->tls_client_ca;
+      return site->tls_client_ca != NULL;
+    case CONFIG_KEY_AUTH_FILE:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: auth_file cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->auth_file = resolve_config_path(base_dir, val);
+      site->view.auth_file = site->auth_file;
+      return site->auth_file != NULL;
+    case CONFIG_KEY_AUTH_REALM:
+      if (!auth_validate_realm(val)) {
+        fprintf(stderr,
+                "%s:%zu: invalid auth_realm (1..%d printable ASCII without '\"' or '\\\\')\n",
+                src_name,
+                line_no,
+                AUTH_MAX_REALM_LEN);
+        return false;
+      }
+      site->auth_realm = strdup(val);
+      if (site->auth_realm == NULL) {
+        return false;
+      }
+      site->view.auth_realm = site->auth_realm;
+      site->view.auth_realm_set = true;
+      return true;
+    case CONFIG_KEY_SEARCH:
+      if (!parse_bool_value(val, &site->view.enable_search)) {
+        fprintf(stderr, "%s:%zu: search must be true or false (got '%s')\n", src_name, line_no, val);
+        return false;
+      }
+      return true;
+    case CONFIG_KEY_REDIRECTS:
+      if (val[0] == '\0') {
+        fprintf(stderr, "%s:%zu: redirects cannot be empty\n", src_name, line_no);
+        return false;
+      }
+      site->redirects_file = resolve_config_path(base_dir, val);
+      site->view.redirects_file = site->redirects_file;
+      return site->redirects_file != NULL;
+    case CONFIG_KEY_PRECOMPRESSED:
+      if (!parse_bool_value(val, &site->view.enable_precompressed)) {
+        fprintf(stderr,
+                "%s:%zu: precompressed must be true or false (got '%s')\n",
+                src_name,
+                line_no,
+                val);
+        return false;
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Validates and stores a parsed key/value pair into the active [server] or [site] block. */
 static bool assign_key_value(config_doc_t *doc,
                              const char *key,
                              const char *val,
                              const char *base_dir,
                              size_t line_no,
                              const char *src_name) {
-  config_key_id_t kid = lookup_key(key);
-  if (kid == CONFIG_KEY_COUNT) {
+  const config_key_spec_t *spec = lookup_key_spec(key);
+  if (spec == NULL) {
     fprintf(stderr, "%s:%zu: unknown config key '%s'\n", src_name, line_no, key);
     return false;
   }
-  uint32_t bit = 1u << (unsigned)kid;
-  if ((doc->seen_keys & bit) != 0) {
+
+  if (doc->current_sec == SEC_SERVER && (spec->scopes & KEY_SCOPE_SERVER) == 0) {
+    fprintf(stderr, "%s:%zu: key '%s' is only valid inside a [site] section\n", src_name, line_no, key);
+    return false;
+  }
+  if (doc->current_sec == SEC_SITE && (spec->scopes & KEY_SCOPE_SITE) == 0) {
+    fprintf(stderr, "%s:%zu: key '%s' is only valid in [server] section\n", src_name, line_no, key);
+    return false;
+  }
+
+  site_entry_t *active_site = (doc->current_sec == SEC_SITE)
+                                  ? &doc->sites[doc->site_count - 1]
+                                  : &doc->server_site;
+  uint32_t bit = 1u << (unsigned)spec->id;
+  if ((active_site->seen_keys & bit) != 0) {
     fprintf(stderr, "%s:%zu: duplicate config key '%s'\n", src_name, line_no, key);
     return false;
   }
-  doc->seen_keys |= bit;
+  active_site->seen_keys |= bit;
 
-  switch (kid) {
+  if (doc->current_sec == SEC_SITE) {
+    return assign_site_key(active_site, spec->id, val, base_dir, line_no, src_name);
+  }
+
+  switch (spec->id) {
     case CONFIG_KEY_PORT: {
       int port = 0;
       if (!config_parse_port(val, &port)) {
@@ -342,13 +614,6 @@ static bool assign_key_value(config_doc_t *doc,
       }
       doc->bind_addr = strdup(val);
       return doc->bind_addr != NULL;
-    case CONFIG_KEY_DOCROOT:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: docroot cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->docroot = resolve_config_path(base_dir, val);
-      return doc->docroot != NULL;
     case CONFIG_KEY_SERVER:
       if (val[0] == '\0') {
         doc->send_server_header = false;
@@ -366,45 +631,6 @@ static bool assign_key_value(config_doc_t *doc,
       doc->send_server_header = true;
       doc->server_identity = strdup(val);
       return doc->server_identity != NULL;
-    case CONFIG_KEY_TLS_CERT:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_cert cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->tls_cert = resolve_config_path(base_dir, val);
-      return doc->tls_cert != NULL;
-    case CONFIG_KEY_TLS_KEY:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_key cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->tls_key = resolve_config_path(base_dir, val);
-      return doc->tls_key != NULL;
-    case CONFIG_KEY_TLS_CLIENT_CA:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_client_ca cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->tls_client_ca = resolve_config_path(base_dir, val);
-      return doc->tls_client_ca != NULL;
-    case CONFIG_KEY_AUTH_FILE:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: auth_file cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->auth_file = resolve_config_path(base_dir, val);
-      return doc->auth_file != NULL;
-    case CONFIG_KEY_AUTH_REALM:
-      if (!auth_validate_realm(val)) {
-        fprintf(stderr,
-                "%s:%zu: invalid auth_realm (1..%d printable ASCII without '\"' or '\\\\')\n",
-                src_name,
-                line_no,
-                AUTH_MAX_REALM_LEN);
-        return false;
-      }
-      doc->auth_realm = strdup(val);
-      return doc->auth_realm != NULL;
     case CONFIG_KEY_USER:
       if (val[0] == '\0') {
         fprintf(stderr, "%s:%zu: user cannot be empty\n", src_name, line_no);
@@ -419,29 +645,6 @@ static bool assign_key_value(config_doc_t *doc,
       }
       doc->user = strdup(val);
       return doc->user != NULL;
-    case CONFIG_KEY_SEARCH:
-      if (!parse_bool_value(val, &doc->search)) {
-        fprintf(stderr, "%s:%zu: search must be true or false (got '%s')\n", src_name, line_no, val);
-        return false;
-      }
-      return true;
-    case CONFIG_KEY_REDIRECTS:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: redirects cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      doc->redirects = resolve_config_path(base_dir, val);
-      return doc->redirects != NULL;
-    case CONFIG_KEY_PRECOMPRESSED:
-      if (!parse_bool_value(val, &doc->precompressed)) {
-        fprintf(stderr,
-                "%s:%zu: precompressed must be true or false (got '%s')\n",
-                src_name,
-                line_no,
-                val);
-        return false;
-      }
-      return true;
     case CONFIG_KEY_LOG:
       if (!config_parse_log_mode(val, &doc->log_mode)) {
         fprintf(stderr,
@@ -452,10 +655,135 @@ static bool assign_key_value(config_doc_t *doc,
         return false;
       }
       return true;
-    case CONFIG_KEY_COUNT:
-      return false;
+    default:
+      return assign_site_key(&doc->server_site, spec->id, val, base_dir, line_no, src_name);
   }
-  return false;
+}
+
+/* Parses a "[site host1 [host2 ...]]" section header into a new site entry. */
+static bool parse_site_section(config_doc_t *doc,
+                               const char *args,
+                               const char *args_end,
+                               size_t line_no,
+                               const char *src_name) {
+  if (doc->site_count >= CONFIG_MAX_SITES) {
+    fprintf(stderr,
+            "%s:%zu: exceeds maximum number of [site] blocks (%d)\n",
+            src_name,
+            line_no,
+            CONFIG_MAX_SITES);
+    return false;
+  }
+
+  if (doc->site_count == doc->site_cap) {
+    size_t new_cap = (doc->site_cap == 0) ? 8 : doc->site_cap * 2;
+    if (new_cap > CONFIG_MAX_SITES) {
+      new_cap = CONFIG_MAX_SITES;
+    }
+    site_entry_t *grown = realloc(doc->sites, new_cap * sizeof(*grown));
+    if (grown == NULL) {
+      return false;
+    }
+    doc->sites = grown;
+    doc->site_cap = new_cap;
+  }
+
+  site_entry_t *entry = &doc->sites[doc->site_count];
+  init_site_entry(entry);
+
+  const char *p = args;
+  while (p < args_end) {
+    while (p < args_end && is_ows(*p)) {
+      p++;
+    }
+    if (p >= args_end) {
+      break;
+    }
+    const char *tstart = p;
+    while (p < args_end && !is_ows(*p)) {
+      p++;
+    }
+    size_t tlen = (size_t)(p - tstart);
+
+    if (memchr(tstart, '*', tlen) != NULL) {
+      fprintf(stderr,
+              "%s:%zu: wildcard hostnames are not supported in [site]\n",
+              src_name,
+              line_no);
+      free_site_entry(entry);
+      return false;
+    }
+    if (tlen > CONFIG_MAX_HOST_LEN) {
+      fprintf(stderr,
+              "%s:%zu: hostname in [site] exceeds %d bytes\n",
+              src_name,
+              line_no,
+              CONFIG_MAX_HOST_LEN);
+      free_site_entry(entry);
+      return false;
+    }
+
+    char raw_host[CONFIG_MAX_HOST_LEN + 1];
+    memcpy(raw_host, tstart, tlen);
+    raw_host[tlen] = '\0';
+
+    char norm_host[CONFIG_MAX_HOST_LEN + 1];
+    if (!config_normalize_host(raw_host, norm_host, sizeof(norm_host), false)) {
+      fprintf(stderr,
+              "%s:%zu: invalid hostname '%s' in [site]\n",
+              src_name,
+              line_no,
+              raw_host);
+      free_site_entry(entry);
+      return false;
+    }
+
+    for (size_t h = 0; h < entry->view.host_count; h++) {
+      if (strcmp(entry->hosts[h], norm_host) == 0) {
+        fprintf(stderr, "%s:%zu: duplicate site host '%s'\n", src_name, line_no, norm_host);
+        free_site_entry(entry);
+        return false;
+      }
+    }
+    for (size_t s = 0; s < doc->site_count; s++) {
+      for (size_t h = 0; h < doc->sites[s].view.host_count; h++) {
+        if (strcmp(doc->sites[s].hosts[h], norm_host) == 0) {
+          fprintf(stderr, "%s:%zu: duplicate site host '%s'\n", src_name, line_no, norm_host);
+          free_site_entry(entry);
+          return false;
+        }
+      }
+    }
+
+    if (entry->view.host_count >= CONFIG_MAX_SITE_HOSTS) {
+      fprintf(stderr,
+              "%s:%zu: too many host aliases in [site] (max %d)\n",
+              src_name,
+              line_no,
+              CONFIG_MAX_SITE_HOSTS);
+      free_site_entry(entry);
+      return false;
+    }
+
+    char *copy = strdup(norm_host);
+    if (copy == NULL) {
+      free_site_entry(entry);
+      return false;
+    }
+    size_t idx = entry->view.host_count++;
+    entry->hosts[idx] = copy;
+    entry->view.hosts[idx] = copy;
+  }
+
+  if (entry->view.host_count == 0) {
+    fprintf(stderr, "%s:%zu: missing host name in [site] section\n", src_name, line_no);
+    free_site_entry(entry);
+    return false;
+  }
+
+  doc->site_count++;
+  doc->current_sec = SEC_SITE;
+  return true;
 }
 
 /* Parses a single stripped INI line into doc; returns false on syntax or validation errors. */
@@ -512,20 +840,33 @@ static bool parse_config_line(config_doc_t *doc,
       return false;
     }
 
-    if (slen != 6 || memcmp(s, "server", 6) != 0) {
-      fprintf(stderr, "%s:%zu: unknown config section '[%.*s]'\n", src_name, line_no, (int)slen, s);
+    if (slen == 6 && memcmp(s, "server", 6) == 0) {
+      if (doc->seen_server_section) {
+        fprintf(stderr, "%s:%zu: duplicate [server] section\n", src_name, line_no);
+        return false;
+      }
+      doc->seen_server_section = true;
+      doc->current_sec = SEC_SERVER;
+      return true;
+    }
+
+    if (slen == 4 && memcmp(s, "site", 4) == 0) {
+      fprintf(stderr, "%s:%zu: missing host name in [site] section\n", src_name, line_no);
       return false;
     }
-    if (doc->seen_server_section) {
-      fprintf(stderr, "%s:%zu: duplicate [server] section\n", src_name, line_no);
-      return false;
+    if (slen > 5 && memcmp(s, "site", 4) == 0 && is_ows(s[4])) {
+      return parse_site_section(doc, s + 5, send, line_no, src_name);
     }
-    doc->seen_server_section = true;
-    return true;
+
+    fprintf(stderr, "%s:%zu: unknown config section '[%.*s]'\n", src_name, line_no, (int)slen, s);
+    return false;
   }
 
-  if (!doc->seen_server_section) {
-    fprintf(stderr, "%s:%zu: config key appears outside [server] section\n", src_name, line_no);
+  if (doc->current_sec == SEC_NONE) {
+    fprintf(stderr,
+            "%s:%zu: config key appears outside [server] or [site] section\n",
+            src_name,
+            line_no);
     return false;
   }
 
@@ -559,6 +900,87 @@ static bool parse_config_line(config_doc_t *doc,
   return assign_key_value(doc, key, val, base_dir, line_no, src_name);
 }
 
+/* Validates cross-section and per-site invariants after all INI lines are parsed. */
+static bool validate_parsed_doc(const config_doc_t *doc, const char *label) {
+  if (!doc->seen_server_section) {
+    fprintf(stderr, "%s: missing required [server] section\n", label);
+    return false;
+  }
+
+  if (doc->site_count == 0) {
+    return true;
+  }
+
+  for (size_t i = 0; i < sizeof(CONFIG_KEY_SPECS) / sizeof(CONFIG_KEY_SPECS[0]); i++) {
+    const config_key_spec_t *spec = &CONFIG_KEY_SPECS[i];
+    if ((spec->scopes & KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS) != 0 &&
+        (doc->server_site.seen_keys & (1u << (unsigned)spec->id)) != 0) {
+      fprintf(stderr,
+              "%s: key '%s' cannot be set in [server] when [site] sections are defined; "
+              "configure it inside each [site] section instead\n",
+              label,
+              spec->name);
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < doc->site_count; i++) {
+    const site_entry_t *site = &doc->sites[i];
+    const char *host = site->view.hosts[0];
+    bool has_docroot = (site->view.docroot != NULL);
+    bool has_redirect = (site->view.redirect_url != NULL);
+
+    if (!has_docroot && !has_redirect) {
+      fprintf(stderr, "%s: [site %s] must specify either 'docroot' or 'redirect'\n", label, host);
+      return false;
+    }
+    if (has_docroot && has_redirect) {
+      fprintf(stderr,
+              "%s: [site %s] cannot specify both 'docroot' and 'redirect'\n",
+              label,
+              host);
+      return false;
+    }
+    if (has_redirect) {
+      if ((site->seen_keys & (1u << CONFIG_KEY_SEARCH)) != 0 ||
+          (site->seen_keys & (1u << CONFIG_KEY_REDIRECTS)) != 0 ||
+          (site->seen_keys & (1u << CONFIG_KEY_AUTH_FILE)) != 0 ||
+          (site->seen_keys & (1u << CONFIG_KEY_AUTH_REALM)) != 0 ||
+          (site->seen_keys & (1u << CONFIG_KEY_PRECOMPRESSED)) != 0) {
+        fprintf(stderr,
+                "%s: [site %s] with 'redirect' cannot set docroot/auth/search/redirects/precompressed\n",
+                label,
+                host);
+        return false;
+      }
+    } else {
+      if ((site->seen_keys & (1u << CONFIG_KEY_REDIRECT_STATUS)) != 0) {
+        fprintf(stderr,
+                "%s: [site %s] sets 'redirect_status' without 'redirect'\n",
+                label,
+                host);
+        return false;
+      }
+      if (site->view.auth_realm_set && site->view.auth_file == NULL) {
+        fprintf(stderr,
+                "%s: [site %s] sets 'auth_realm' without 'auth_file'\n",
+                label,
+                host);
+        return false;
+      }
+    }
+    if ((site->view.tls_cert != NULL) != (site->view.tls_key != NULL)) {
+      fprintf(stderr,
+              "%s: [site %s] must specify both 'tls_cert' and 'tls_key'\n",
+              label,
+              host);
+      return false;
+    }
+  }
+
+  return true;
+}
+
 config_doc_t *config_parse(const char *buf,
                            size_t len,
                            const char *base_dir,
@@ -577,6 +999,7 @@ config_doc_t *config_parse(const char *buf,
   if (doc == NULL) {
     return NULL;
   }
+  init_site_entry(&doc->server_site);
 
   size_t pos = 0;
   size_t line_no = 1;
@@ -597,8 +1020,7 @@ config_doc_t *config_parse(const char *buf,
     line_no++;
   }
 
-  if (!doc->seen_server_section) {
-    fprintf(stderr, "%s: missing required [server] section\n", label);
+  if (!validate_parsed_doc(doc, label)) {
     config_free(doc);
     return NULL;
   }
@@ -635,52 +1057,64 @@ void config_apply(const config_doc_t *doc, bzot_config_t *cfg, bool *auth_realm_
   if (doc == NULL || cfg == NULL) {
     return;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_PORT)) {
+  const site_entry_t *s = &doc->server_site;
+  if (s->seen_keys & (1u << CONFIG_KEY_PORT)) {
     cfg->port = doc->port;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_BIND)) {
+  if (s->seen_keys & (1u << CONFIG_KEY_BIND)) {
     cfg->bind_addr = doc->bind_addr;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_DOCROOT)) {
-    cfg->docroot = doc->docroot;
+  if (s->seen_keys & (1u << CONFIG_KEY_DOCROOT)) {
+    cfg->docroot = s->docroot;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_SERVER)) {
+  if (s->seen_keys & (1u << CONFIG_KEY_SERVER)) {
     cfg->send_server_header = doc->send_server_header;
     cfg->server_identity = doc->server_identity;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_TLS_CERT)) {
-    cfg->tls_cert = doc->tls_cert;
+  if (s->seen_keys & (1u << CONFIG_KEY_TLS_CERT)) {
+    cfg->tls_cert = s->tls_cert;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_TLS_KEY)) {
-    cfg->tls_key = doc->tls_key;
+  if (s->seen_keys & (1u << CONFIG_KEY_TLS_KEY)) {
+    cfg->tls_key = s->tls_key;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_TLS_CLIENT_CA)) {
-    cfg->tls_client_ca = doc->tls_client_ca;
+  if (s->seen_keys & (1u << CONFIG_KEY_TLS_CLIENT_CA)) {
+    cfg->tls_client_ca = s->tls_client_ca;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_AUTH_FILE)) {
-    cfg->auth_file = doc->auth_file;
+  if (s->seen_keys & (1u << CONFIG_KEY_AUTH_FILE)) {
+    cfg->auth_file = s->auth_file;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_AUTH_REALM)) {
-    cfg->auth_realm = doc->auth_realm;
+  if (s->seen_keys & (1u << CONFIG_KEY_AUTH_REALM)) {
+    cfg->auth_realm = s->auth_realm;
     if (auth_realm_set != NULL) {
       *auth_realm_set = true;
     }
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_USER)) {
+  if (s->seen_keys & (1u << CONFIG_KEY_USER)) {
     cfg->user = doc->user;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_SEARCH)) {
-    cfg->enable_search = doc->search;
+  if (s->seen_keys & (1u << CONFIG_KEY_SEARCH)) {
+    cfg->enable_search = s->view.enable_search;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_REDIRECTS)) {
-    cfg->redirects_file = doc->redirects;
+  if (s->seen_keys & (1u << CONFIG_KEY_REDIRECTS)) {
+    cfg->redirects_file = s->redirects_file;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_PRECOMPRESSED)) {
-    cfg->enable_precompressed = doc->precompressed;
+  if (s->seen_keys & (1u << CONFIG_KEY_PRECOMPRESSED)) {
+    cfg->enable_precompressed = s->view.enable_precompressed;
   }
-  if (doc->seen_keys & (1u << CONFIG_KEY_LOG)) {
+  if (s->seen_keys & (1u << CONFIG_KEY_LOG)) {
     cfg->log_mode = doc->log_mode;
   }
+}
+
+size_t config_site_count(const config_doc_t *doc) {
+  return (doc != NULL) ? doc->site_count : 0;
+}
+
+const config_site_t *config_site_at(const config_doc_t *doc, size_t index) {
+  if (doc == NULL || index >= doc->site_count) {
+    return NULL;
+  }
+  return &doc->sites[index].view;
 }
 
 void config_free(config_doc_t *doc) {
@@ -688,14 +1122,12 @@ void config_free(config_doc_t *doc) {
     return;
   }
   free(doc->bind_addr);
-  free(doc->docroot);
   free(doc->server_identity);
-  free(doc->tls_cert);
-  free(doc->tls_key);
-  free(doc->tls_client_ca);
-  free(doc->auth_file);
-  free(doc->auth_realm);
   free(doc->user);
-  free(doc->redirects);
+  free_site_entry(&doc->server_site);
+  for (size_t i = 0; i < doc->site_count; i++) {
+    free_site_entry(&doc->sites[i]);
+  }
+  free(doc->sites);
   free(doc);
 }
