@@ -129,16 +129,19 @@ static void cleanup_worker(int sig) {
 
 /* Log line written by the SIGALRM handler; switched when the request phase ends. */
 static const char *volatile deadline_log_line = "408 - - (request deadline exceeded)\n";
+static volatile sig_atomic_t log_deadlines = 1;
 
 /*
  * SIGALRM handler for a worker whose deadline expired: logs with the
- * async-signal-safe write() and terminates the worker immediately.
+ * async-signal-safe write() (unless -L none) and terminates the worker immediately.
  */
 static void handle_deadline(int sig) {
   (void)sig;
-  const char *msg = deadline_log_line;
-  ssize_t r = write(STDOUT_FILENO, msg, strlen(msg));
-  (void)r;
+  if (log_deadlines) {
+    const char *msg = deadline_log_line;
+    ssize_t r = write(STDOUT_FILENO, msg, strlen(msg));
+    (void)r;
+  }
   _exit(0);
 }
 
@@ -249,7 +252,7 @@ static void print_usage(const char *prog) {
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
           "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] [-Z] "
-          "[-v] [-h]\n"
+          "[-L anon|errors|none|full] [-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -269,6 +272,8 @@ static void print_usage(const char *prog) {
           "                and exit without binding a socket\n"
           "  -t input      Run a one-shot test during -I (search query, or URL path with -r)\n"
           "  -Z            Disable serving pre-compressed .br/.gz static files\n"
+          "  -L mode       Access log mode: anon (default, /24 IPv4 mask), errors (4xx/5xx\n"
+          "                only, /24 mask), none (disable access logs), or full (raw IP)\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -398,8 +403,55 @@ static int run_passwd_mode(const char *username, const char *auth_file) {
   return EXIT_SUCCESS;
 }
 
-/* Writes a single-line UTC access log entry to stdout (suitable for journald). */
-static void access_log(const char *client_ip, int status, const char *method, const char *path) {
+/*
+ * Masks the last octet of an IPv4 address to /24 (e.g. "203.0.113.42" ->
+ * "203.0.113.0") so access logs never store identifying client IPs.
+ */
+static void anonymize_ipv4(const char *ip, char *out, size_t out_size) {
+  if (out == NULL || out_size < 2) {
+    return;
+  }
+  if (ip == NULL || ip[0] == '\0') {
+    strcpy(out, "-");
+    return;
+  }
+  const char *last_dot = strrchr(ip, '.');
+  if (last_dot == NULL) {
+    strcpy(out, "-");
+    return;
+  }
+  size_t prefix_len = (size_t)(last_dot - ip + 1);
+  if (prefix_len + 2 > out_size) {
+    strcpy(out, "-");
+    return;
+  }
+  memcpy(out, ip, prefix_len);
+  out[prefix_len] = '0';
+  out[prefix_len + 1] = '\0';
+}
+
+/* Writes a single-line UTC access log entry respecting the configured privacy mode. */
+static void access_log(log_mode_t mode,
+                       const char *client_ip,
+                       int status,
+                       const char *method,
+                       const char *path) {
+  if (mode == LOG_MODE_NONE) {
+    return;
+  }
+  if (mode == LOG_MODE_ERRORS && status < 400) {
+    return;
+  }
+
+  char masked_ip[INET_ADDRSTRLEN];
+  const char *logged_ip;
+  if (mode == LOG_MODE_FULL) {
+    logged_ip = (client_ip != NULL) ? client_ip : "-";
+  } else {
+    anonymize_ipv4(client_ip, masked_ip, sizeof(masked_ip));
+    logged_ip = masked_ip;
+  }
+
   char ts[32] = "-";
   time_t now = time(NULL);
   struct tm gm;
@@ -408,7 +460,7 @@ static void access_log(const char *client_ip, int status, const char *method, co
   }
   printf("%s %s %d %s %s\n",
          ts,
-         client_ip ? client_ip : "-",
+         logged_ip,
          status,
          method ? method : "-",
          path ? path : "-");
@@ -711,7 +763,8 @@ static void handle_connection(int sockfd,
                               const redirect_table_t *redirects,
                               const char *redirects_real,
                               const search_index_t *search_idx,
-                              bool allow_precompressed) {
+                              bool allow_precompressed,
+                              log_mode_t log_mode) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
   set_deadline(REQUEST_DEADLINE_SEC);
 
@@ -752,7 +805,7 @@ static void handle_connection(int sockfd,
   if (!headers_complete) {
     if (total_read == MAX_REQUEST_SIZE) {
       http_send_error(&conn, 431, NULL, false, server_header);
-      access_log(client_ip, 431, NULL, NULL);
+      access_log(log_mode, client_ip, 431, NULL, NULL);
       if (conn.tls == NULL) {
         shutdown(sockfd, SHUT_WR);
         char drain[1024];
@@ -777,7 +830,7 @@ static void handle_connection(int sockfd,
   if (parse_err != 0) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_error(&conn, parse_err, NULL, false, server_header);
-    access_log(client_ip, parse_err, NULL, NULL);
+    access_log(log_mode, client_ip, parse_err, NULL, NULL);
     net_conn_close(&conn);
     return;
   }
@@ -788,7 +841,7 @@ static void handle_connection(int sockfd,
   if (auth_store != NULL && !auth_verify_header(auth_store, req.authorization)) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_unauthorized(&conn, auth_realm, req.method == HTTP_METHOD_HEAD, server_header);
-    access_log(client_ip, 401, method_str, req.path);
+    access_log(log_mode, client_ip, 401, method_str, req.path);
     net_conn_close(&conn);
     return;
   }
@@ -806,13 +859,13 @@ static void handle_connection(int sockfd,
         http_send_redirect(
             &conn, rmatch.status, rmatch.location, server_header, auth_store != NULL);
       }
-      access_log(client_ip, rmatch.status, method_str, req.path);
+      access_log(log_mode, client_ip, rmatch.status, method_str, req.path);
       net_conn_close(&conn);
       return;
     }
     if (rrc < 0) {
       http_send_error(&conn, 400, NULL, req.method == HTTP_METHOD_HEAD, server_header);
-      access_log(client_ip, 400, method_str, req.path);
+      access_log(log_mode, client_ip, 400, method_str, req.path);
       net_conn_close(&conn);
       return;
     }
@@ -820,7 +873,7 @@ static void handle_connection(int sockfd,
 
   if (search_idx != NULL && strcmp(req.path, "/search") == 0) {
     int status = handle_search_request(&conn, &req, search_idx, server_header, auth_store != NULL);
-    access_log(client_ip, status, method_str, req.path);
+    access_log(log_mode, client_ip, status, method_str, req.path);
     net_conn_close(&conn);
     return;
   }
@@ -851,7 +904,7 @@ static void handle_connection(int sockfd,
     http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
   }
 
-  access_log(client_ip, status, method_str, req.path);
+  access_log(log_mode, client_ip, status, method_str, req.path);
   net_conn_close(&conn);
 }
 
@@ -863,7 +916,7 @@ int main(int argc, char **argv) {
   const char *inspect_test = NULL;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Sr:It:Zvh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Sr:It:ZL:vh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -938,6 +991,22 @@ int main(int argc, char **argv) {
         break;
       case 'Z':
         cfg.enable_precompressed = false;
+        break;
+      case 'L':
+        if (strcmp(optarg, "anon") == 0) {
+          cfg.log_mode = LOG_MODE_ANON;
+        } else if (strcmp(optarg, "errors") == 0) {
+          cfg.log_mode = LOG_MODE_ERRORS;
+        } else if (strcmp(optarg, "none") == 0) {
+          cfg.log_mode = LOG_MODE_NONE;
+        } else if (strcmp(optarg, "full") == 0) {
+          cfg.log_mode = LOG_MODE_FULL;
+        } else {
+          fprintf(stderr,
+                  "Invalid log mode '%s': expected anon, errors, none, or full\n",
+                  optarg);
+          return EXIT_FAILURE;
+        }
         break;
       case 'v':
         printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
@@ -1147,6 +1216,9 @@ int main(int argc, char **argv) {
   }
   fflush(stdout);
 
+#if USE_MULTIPROCESS
+  log_deadlines = (cfg.log_mode != LOG_MODE_NONE);
+#endif
   time_t last_accept_error_log = 0;
 
   while (running) {
@@ -1245,7 +1317,7 @@ int main(int argc, char **argv) {
         net_set_timeouts(client_sockfd, 2);
         http_send_error(&busy_conn, 503, NULL, false, server_header);
       }
-      access_log(client_ip, 503, NULL, NULL);
+      access_log(cfg.log_mode, client_ip, 503, NULL, NULL);
       close(client_sockfd);
       continue;
     }
@@ -1272,7 +1344,8 @@ int main(int argc, char **argv) {
                         redirects,
                         redirects_real,
                         search_idx,
-                        cfg.enable_precompressed);
+                        cfg.enable_precompressed,
+                        cfg.log_mode);
       _exit(0);
     } else {
       active_workers++;
@@ -1290,7 +1363,8 @@ int main(int argc, char **argv) {
                       redirects,
                       redirects_real,
                       search_idx,
-                      cfg.enable_precompressed);
+                      cfg.enable_precompressed,
+                      cfg.log_mode);
 #endif
   }
 

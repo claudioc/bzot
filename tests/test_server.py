@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.8.0")
+        self.assertEqual(headers["server"], "bzot/0.9.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -353,6 +353,8 @@ class BzotIntegrationTest(unittest.TestCase):
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("content-security-policy"), "frame-ancestors 'none'")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+                self.assertEqual(headers.get("permissions-policy"), "browsing-topics=()")
 
     # Testing HTTP/1.1 Host requirement, HTTP/1.0 fallback, and absolute-form targets.
     def test_host_header_and_absolute_form(self) -> None:
@@ -445,7 +447,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.8.0 (+tls)" if bzot_has_tls() else "bzot 0.8.0"
+        expected = "bzot 0.9.0 (+tls)" if bzot_has_tls() else "bzot 0.9.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -626,7 +628,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.8.0")
+        self.assertEqual(headers["server"], "bzot/0.9.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -689,6 +691,8 @@ class BzotTlsIntegrationTest(unittest.TestCase):
         self.assertIn("date", headers)
         self.assertEqual(headers.get("x-frame-options"), "DENY")
         self.assertEqual(headers.get("content-security-policy"), "frame-ancestors 'none'")
+        self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+        self.assertEqual(headers.get("permissions-policy"), "browsing-topics=()")
 
     # Testing whether -a enforces mutual TLS (rejects clients without a cert signed by the CA).
     def test_https_mutual_tls_client_ca(self) -> None:
@@ -756,8 +760,8 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             finally:
                 proc.send_signal(signal.SIGTERM)
                 out, _ = proc.communicate(timeout=3)
-            # Verify access log includes UTC timestamp and client IP
-            self.assertRegex(out, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 127\.0\.0\.1 200 GET /")
+            # Verify access log includes UTC timestamp and /24-anonymized client IP by default
+            self.assertRegex(out, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 127\.0\.0\.0 200 GET /")
 
 
 class BzotAuthIntegrationTest(unittest.TestCase):
@@ -910,9 +914,11 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.8.0")
+                self.assertEqual(headers.get("server"), "bzot/0.9.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+                self.assertEqual(headers.get("permissions-policy"), "browsing-topics=()")
                 self.assertIn("date", headers)
                 self.assertEqual(body, b"401 Unauthorized\n")
 
@@ -2263,6 +2269,85 @@ class BzotHttpEnhancementsIntegrationTest(unittest.TestCase):
         finally:
             proc_z.send_signal(signal.SIGTERM)
             proc_z.communicate(timeout=3)
+
+
+class BzotPrivacyLoggingIntegrationTest(unittest.TestCase):
+    """End-to-end tests for -L access log modes (anon default, full, errors, none)."""
+
+    @staticmethod
+    def run_requests_with_log_mode(extra_args: list[str]) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.html"), "wb") as f:
+                f.write(b"<h1>Privacy Test</h1>\n")
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, *extra_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        out, err = proc.communicate()
+                        raise RuntimeError(f"bzot exited early ({proc.returncode}): {out} {err}")
+                    try:
+                        with socket.create_connection((HOST, port), timeout=0.2):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+
+                for path in [b"/?secret=123", b"/missing?token=xyz"]:
+                    with socket.create_connection((HOST, port), timeout=2) as sock:
+                        sock.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        recv_all(sock)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+            if proc.returncode != 0:
+                raise AssertionError(f"Expected clean shutdown (exit 0), got {proc.returncode}: {out} {err}")
+            return out, err
+
+    # Testing default anon mode, -L full, -L errors, -L none, and invalid -L rejection.
+    def test_access_log_modes(self) -> None:
+        # 1. Default (-L anon): /24 masked IP (127.0.0.0), query strings never logged
+        out_default, _ = self.run_requests_with_log_mode([])
+        access_lines = [line for line in out_default.splitlines() if " GET " in line]
+        self.assertEqual(len(access_lines), 2, out_default)
+        self.assertIn(" 127.0.0.0 200 GET /", access_lines[0])
+        self.assertIn(" 127.0.0.0 404 GET /missing", access_lines[1])
+        self.assertNotIn("127.0.0.1 ", "\n".join(access_lines))
+        self.assertNotIn("secret", out_default)
+        self.assertNotIn("token", out_default)
+
+        # 2. -L full: raw peer IP (127.0.0.1)
+        out_full, _ = self.run_requests_with_log_mode(["-L", "full"])
+        full_lines = [line for line in out_full.splitlines() if " GET " in line]
+        self.assertEqual(len(full_lines), 2, out_full)
+        self.assertIn(" 127.0.0.1 200 GET /", full_lines[0])
+        self.assertIn(" 127.0.0.1 404 GET /missing", full_lines[1])
+
+        # 3. -L errors: 200 omitted, 404 logged with /24 masked IP
+        out_err, _ = self.run_requests_with_log_mode(["-L", "errors"])
+        err_lines = [line for line in out_err.splitlines() if " GET " in line]
+        self.assertEqual(len(err_lines), 1, out_err)
+        self.assertIn(" 127.0.0.0 404 GET /missing", err_lines[0])
+
+        # 4. -L none: zero access log lines
+        out_none, _ = self.run_requests_with_log_mode(["-L", "none"])
+        none_lines = [line for line in out_none.splitlines() if " GET " in line]
+        self.assertEqual(none_lines, [], out_none)
+
+        # 5. Invalid -L argument fails fast
+        bad_l = subprocess.run(
+            [BZOT_BIN, "-L", "bogus"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertNotEqual(bad_l.returncode, 0)
+        self.assertIn("Invalid log mode", bad_l.stderr)
 
 
 if __name__ == "__main__":

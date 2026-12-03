@@ -47,17 +47,24 @@
 #define FILE_CHUNK_SIZE 16384
 
 /*
- * Security headers sent on every response:
+ * Security and privacy headers sent on every response:
  * - X-Frame-Options / CSP frame-ancestors: forbid embedding in any <iframe>
  *   (clickjacking). XFO covers legacy browsers; frame-ancestors is the modern
  *   standard and takes precedence where supported.
  * - X-Content-Type-Options: stop browsers from MIME-sniffing responses into
  *   executable types.
+ * - Referrer-Policy: strict-origin-when-cross-origin keeps full paths on
+ *   same-origin, sends only the origin across HTTPS sites (never article URLs),
+ *   and sends nothing on HTTPS->HTTP downgrades without breaking embeds.
+ * - Permissions-Policy: browsing-topics=() opts out of Chrome Topics ad
+ *   tracking with zero side effects on static sites or web apps.
  */
 #define SECURITY_HEADERS                                  \
   "X-Frame-Options: DENY\r\n"                             \
   "Content-Security-Policy: frame-ancestors 'none'\r\n"   \
-  "X-Content-Type-Options: nosniff\r\n"
+  "X-Content-Type-Options: nosniff\r\n"                   \
+  "Referrer-Policy: strict-origin-when-cross-origin\r\n"  \
+  "Permissions-Policy: browsing-topics=()\r\n"
 
 /* Converts a single ASCII hex digit to its numeric value, or -1 if invalid. */
 static int hex_value(char c) {
@@ -1551,7 +1558,7 @@ int http_serve_file(net_conn_t *conn,
   }
 
   if (not_modified) {
-    char not_mod[1024];
+    char not_mod[1536];
     int nlen = snprintf(
         not_mod,
         sizeof(not_mod),

@@ -20,6 +20,9 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
   - [Redirects (`_redirects`)](#redirects-_redirects)
     - [Rule Format \& Strict Validation](#rule-format--strict-validation)
     - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
+  - [Logging and Privacy](#logging-and-privacy)
+    - [Access Logs (`-L`)](#access-logs--l)
+    - [Security \& Privacy Response Headers](#security--privacy-response-headers)
   - [Running Tests](#running-tests)
   - [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
   - [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
@@ -81,7 +84,7 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.8.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.9.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -94,6 +97,7 @@ CLI options:
 - `-I`: Dry-run inspection for `-d <docroot>` and/or `-r <file>`, print stats, and exit without binding a socket
 - `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, or a URL path with optional `?query` for `-r`; requires `-I` and cannot be combined with both `-S` and `-r`)
 - `-Z`: Disable serving pre-compressed `.br` / `.gz` static files
+- `-L <mode>`: Access log mode: `anon` (default, `/24` IPv4 mask), `errors` (`4xx`/`5xx` only, `/24` mask), `none` (disable access logs), or `full` (raw peer IP)
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -133,7 +137,7 @@ Security notes:
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
 - Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects` and the canonical `-r` file (`404 Not Found`); `/.well-known/` is still served.
 - Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
-- Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), and `X-Content-Type-Options: nosniff` on every response.
+- Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: browsing-topics=()` on every response.
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
 - Serves `<docroot>/404.html` on missing files (`404`) and `<docroot>/410.html` on `410 Gone` rules when present, otherwise plain-text responses.
 - Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, weak `ETag` (`W/"<ino>-<size>-<mtime>[-br|-gz]"`), and `Cache-Control`, returning `304 Not Modified` on `If-None-Match` (taking precedence over `If-Modified-Since` per RFC 9110) or `If-Modified-Since`.
@@ -326,6 +330,44 @@ Rules are validated strictly at startup and on `SIGHUP` (fail-fast: malformed fi
 ```
 
 - **Hot-reload (`SIGHUP`)**: Loaded after `-u` privilege drop (CoW-shared across workers) and reloaded live on `SIGHUP` alongside `-S`, keeping the previous ruleset intact if the file fails validation.
+
+## Logging and Privacy
+
+`bzot` is built with visitor privacy as a default rather than an afterthought:
+
+### Access Logs (`-L`)
+
+By design, `bzot` never logs `User-Agent`, `Referer`, cookies, `Authorization` headers, or URL query strings (so visitor `/search?q=...` terms are never written to disk). Each logged line contains only UTC timestamp, client IP field (zeroed by default), HTTP status, method, and decoded path:
+
+```text
+2026-12-03T17:30:00Z 203.0.113.0 200 GET /posts/hello/
+```
+
+Choose how client IPs and events are logged with `-L <mode>`:
+
+- **`anon` (default)**: Logs all requests with the last IPv4 octet zeroed (`/24` subnet mask, e.g. `203.0.113.42` -> `203.0.113.0`) so you retain traffic health and `404` visibility without storing identifying IPs.
+- **`errors`**: Logs only `4xx`/`5xx` responses (`400`, `401`, `403`, `404`, `410`, `416`, `431`, `5xx`), using the same `/24` IPv4 mask while staying silent for normal `200`/`304`/`3xx` traffic.
+- **`none`**: Disables all per-request access logs (and per-connection timeout lines); only startup, reload, and error diagnostics remain.
+- **`full`**: Logs the raw peer IP (`203.0.113.42`) when needed for debugging or tools like `fail2ban`.
+
+```sh
+# Strict zero-access-log mode
+./bzot -p 8081 -d /path/to/site -L none
+
+# Error-only anonymized logging
+./bzot -p 8081 -d /path/to/site -L errors
+```
+
+*(Note: When running behind Cloudflare or another reverse proxy, the peer IP seen by `bzot` is already the proxy's edge IP rather than the visitor's home IP, since `bzot` does not parse `X-Forwarded-For`.)*
+
+### Security & Privacy Response Headers
+
+Every response (`200`, `206`, `3xx`, `4xx`, `503`) includes five fixed hardening and privacy headers chosen to avoid breaking static blogs or client-side apps:
+
+- **`Referrer-Policy: strict-origin-when-cross-origin`**: Sends the full path on same-origin navigation, sends **only the origin** (`https://example.com/`, never specific article URLs or unlisted drafts) when visitors click external HTTPS links, and omits the header on HTTPS-to-HTTP downgrades. Unlike stricter `no-referrer`, this avoids breaking rare third-party embeds that check `Referer` and lets other indie blogs see referrals to your domain without leaking reader paths.
+- **`Permissions-Policy: browsing-topics=()`**: Opts your site out of Chrome's Topics ad-targeting API with zero side effects. Hardware permissions (`camera`, `microphone`, `geolocation`) are intentionally not blocked globally so interactive web apps hosted on `bzot` continue to work.
+- **`X-Frame-Options: DENY` & `Content-Security-Policy: frame-ancestors 'none'`**: Prevents your site from being embedded inside third-party `<iframe>`s (clickjacking protection). Side effect: legitimate cross-site `<iframe>` embeds of your pages are also blocked.
+- **`X-Content-Type-Options: nosniff`**: Prevents browsers from MIME-sniffing static files into executable types.
 
 ## Running Tests
 

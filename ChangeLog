@@ -2,6 +2,16 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.9.0 - 2026-12-03
+
+### Features
+- **Privacy-First Access Logging (`-L`)**: Added `-L anon|errors|none|full` defaulting to `anon` (`/24` IPv4 mask, e.g. `203.0.113.42` -> `203.0.113.0`), with `errors` (`4xx`/`5xx` only, masked `/24`), `none` (disables per-request access logs and worker timeout lines), and `full` (raw peer IP).
+- **Privacy Response Headers**: Added `Referrer-Policy: strict-origin-when-cross-origin` and `Permissions-Policy: browsing-topics=()` to every response alongside existing anti-framing and nosniff headers.
+
+### Tests & Documentation
+- Added `BzotPrivacyLoggingIntegrationTest` in `tests/test_server.py` covering default `anon` masking, query-string omission, `-L full`, `-L errors`, `-L none`, and invalid `-L` rejection, plus header assertions for `Referrer-Policy` and `Permissions-Policy`.
+- Added a dedicated **Logging and Privacy** section in `README.md` (documenting `-L` modes, omitted request fields, and header rationale/side effects) and bumped version to `0.9.0`.
+
 ## 0.8.0 - 2026-12-03
 
 ### Features

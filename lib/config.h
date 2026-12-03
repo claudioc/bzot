@@ -25,6 +25,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef enum {
+  LOG_MODE_ANON = 0,
+  LOG_MODE_NONE = 1,
+  LOG_MODE_ERRORS = 2,
+  LOG_MODE_FULL = 3
+} log_mode_t;
+
 /*
  * Runtime configuration for bzot. Initialized from BZOT_DEFAULT_CONFIG and
  * overridden by CLI flags (and in the future, an optional config file).
@@ -44,6 +51,7 @@ typedef struct {
   bool enable_search;
   const char *redirects_file;
   bool enable_precompressed;
+  log_mode_t log_mode;
 } bzot_config_t;
 
 static const bzot_config_t BZOT_DEFAULT_CONFIG = {
@@ -61,6 +69,7 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .enable_search = false,
     .redirects_file = NULL,
     .enable_precompressed = true,
+    .log_mode = LOG_MODE_ANON,
 };
 
 #endif /* BZOT_CONFIG_H */
