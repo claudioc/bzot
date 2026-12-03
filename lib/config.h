@@ -42,6 +42,7 @@ typedef struct {
   const char *auth_realm;
   const char *user;
   bool enable_search;
+  const char *redirects_file;
 } bzot_config_t;
 
 static const bzot_config_t BZOT_DEFAULT_CONFIG = {
@@ -57,6 +58,7 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .auth_realm = "Restricted",
     .user = NULL,
     .enable_search = false,
+    .redirects_file = NULL,
 };
 
 #endif /* BZOT_CONFIG_H */

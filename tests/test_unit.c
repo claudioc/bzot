@@ -357,6 +357,18 @@ static void test_resolve_path(void) {
   assert(http_resolve_path(root_real, "/.well-known/security.txt", resolved, sizeof(resolved), &redirect) == 200);
   assert(http_resolve_path(root_real, "/blog/.well-known/x", resolved, sizeof(resolved), &redirect) == 404);
 
+  /* Root /_redirects must always be hidden from static HTTP serving (404) */
+  char redir_file[PATH_MAX + 32];
+  assert((size_t)snprintf(redir_file, sizeof(redir_file), "%s/_redirects", root_real) <
+         sizeof(redir_file));
+  f = fopen(redir_file, "w");
+  assert(f != NULL);
+  fputs("/old /new 301\n", f);
+  fclose(f);
+  assert(http_resolve_path(root_real, "/_redirects", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/blog/../_redirects", resolved, sizeof(resolved), &redirect) == 404);
+  unlink(redir_file);
+
   unlink(dotlink);
   unlink(wkfile);
   unlink(envfile);
@@ -1380,6 +1392,101 @@ static void test_redirects_parse_rejects_invalid(void) {
   close(saved_err);
 }
 
+/* Testing whether http_send_redirect and http_send_gone emit expected status, Cache-Control, and bodies. */
+static void test_http_send_redirect_and_gone(void) {
+  static const struct {
+    int status;
+    const char *expected_line;
+    bool is_private;
+    const char *expected_cc;
+  } redir_cases[] = {
+      {301, "HTTP/1.1 301 Moved Permanently\r\n", false, "Cache-Control: public, max-age=3600\r\n"},
+      {302, "HTTP/1.1 302 Found\r\n", false, "Cache-Control: no-cache\r\n"},
+      {307, "HTTP/1.1 307 Temporary Redirect\r\n", false, "Cache-Control: no-cache\r\n"},
+      {308, "HTTP/1.1 308 Permanent Redirect\r\n", false, "Cache-Control: public, max-age=3600\r\n"},
+      {301, "HTTP/1.1 301 Moved Permanently\r\n", true, "Cache-Control: private, no-store\r\n"},
+      {302, "HTTP/1.1 302 Found\r\n", true, "Cache-Control: private, no-store\r\n"},
+  };
+
+  for (size_t i = 0; i < sizeof(redir_cases) / sizeof(redir_cases[0]); i++) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    net_conn_t conn = {.fd = sv[0], .tls = NULL};
+    http_send_redirect(&conn,
+                       redir_cases[i].status,
+                       "/target?ok=1",
+                       "bzot/test",
+                       redir_cases[i].is_private);
+    close(sv[0]);
+
+    char raw[4096];
+    read_sock_all(sv[1], raw, sizeof(raw));
+    close(sv[1]);
+
+    assert(strncmp(raw, redir_cases[i].expected_line, strlen(redir_cases[i].expected_line)) == 0);
+    assert(strstr(raw, "Location: /target?ok=1\r\n") != NULL);
+    assert(strstr(raw, redir_cases[i].expected_cc) != NULL);
+    assert(strstr(raw, "Content-Length: 0\r\n") != NULL);
+  }
+
+  /* 410 Gone plain-text GET, HEAD, and private Cache-Control */
+  {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    net_conn_t conn = {.fd = sv[0], .tls = NULL};
+    http_send_gone(&conn, NULL, false, "bzot/test", true);
+    close(sv[0]);
+
+    char raw[4096];
+    read_sock_all(sv[1], raw, sizeof(raw));
+    close(sv[1]);
+
+    assert(strncmp(raw, "HTTP/1.1 410 Gone\r\n", 19) == 0);
+    assert(strstr(raw, "Cache-Control: private, no-store\r\n") != NULL);
+    assert(strstr(raw, "\r\n\r\n410 Gone\n") != NULL);
+  }
+
+  /* 410 Gone with custom <docroot>/410.html (GET + HEAD) */
+  char tmp_template[] = "/tmp/bzot_gone_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+  char root_real[PATH_MAX];
+  assert(realpath(tmpdir, root_real) != NULL);
+
+  char html_path[PATH_MAX + 32];
+  assert((size_t)snprintf(html_path, sizeof(html_path), "%s/410.html", root_real) <
+         sizeof(html_path));
+  FILE *f = fopen(html_path, "w");
+  assert(f != NULL);
+  fputs("<h1>Permanently Removed</h1>\n", f);
+  fclose(f);
+
+  for (int is_head = 0; is_head <= 1; is_head++) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    net_conn_t conn = {.fd = sv[0], .tls = NULL};
+    http_send_gone(&conn, root_real, is_head != 0, "bzot/test", is_head != 0);
+    close(sv[0]);
+
+    char raw[4096];
+    read_sock_all(sv[1], raw, sizeof(raw));
+    close(sv[1]);
+
+    assert(strncmp(raw, "HTTP/1.1 410 Gone\r\n", 19) == 0);
+    assert(strstr(raw, "Content-Type: text/html; charset=utf-8\r\n") != NULL);
+    if (is_head) {
+      assert(strstr(raw, "Cache-Control: private, no-store\r\n") != NULL);
+      assert(strstr(raw, "Permanently Removed") == NULL);
+    } else {
+      assert(strstr(raw, "Cache-Control:") == NULL);
+      assert(strstr(raw, "<h1>Permanently Removed</h1>\n") != NULL);
+    }
+  }
+
+  unlink(html_path);
+  rmdir(root_real);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1407,6 +1514,7 @@ int main(void) {
   test_search_hardening();
   test_redirects_parse_and_match();
   test_redirects_parse_rejects_invalid();
+  test_http_send_redirect_and_gone();
 
   puts("All C unit tests passed.");
   return 0;

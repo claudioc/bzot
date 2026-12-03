@@ -81,9 +81,10 @@ bool http_parse_date(const char *date_str, time_t *out);
 /*
  * Safely resolves req_path under canonical docroot_real.
  * Blocks path traversal and symlinks escaping docroot_real (403), hides
- * dotfiles/dot-directories such as .git or .env (404, except /.well-known/), detects
- * directories missing a trailing slash (301 with *needs_redirect = true),
- * resolves directory indexes to index.html, and verifies readability.
+ * dotfiles/dot-directories such as .git or .env (404, except /.well-known/)
+ * as well as root /_redirects (404), detects directories missing a trailing
+ * slash (301 with *needs_redirect = true), resolves directory indexes to
+ * index.html, and verifies readability.
  * Returns 200 on a servable regular file, 301 for redirect, or 400/403/404.
  */
 int http_resolve_path(const char *docroot_real,
@@ -103,6 +104,17 @@ void http_send_error(net_conn_t *conn,
                      const char *server_header);
 
 /*
+ * Sends a 410 Gone response (serving <docroot_real>/410.html when present,
+ * otherwise plain-text "410 Gone\n"). Emits Cache-Control: private, no-store
+ * when is_private is true. Includes Server header when server_header is non-NULL.
+ */
+void http_send_gone(net_conn_t *conn,
+                    const char *docroot_real,
+                    bool is_head,
+                    const char *server_header,
+                    bool is_private);
+
+/*
  * Sends a 401 Unauthorized response with a WWW-Authenticate: Basic header for
  * realm and Cache-Control: private, no-store.
  */
@@ -119,8 +131,17 @@ void http_send_unauthorized(net_conn_t *conn,
  */
 int http_build_location(const char *path, const char *query, char *out, size_t out_size);
 
-/* Sends a 301 Moved Permanently redirect to the given Location. */
-void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header);
+/*
+ * Sends an HTTP 3xx redirect (301, 302, 307, or 308) to location.
+ * Emits Cache-Control: private, no-store when is_private is true,
+ * public, max-age=3600 for permanent redirects (301/308), and no-cache
+ * for temporary redirects (302/307).
+ */
+void http_send_redirect(net_conn_t *conn,
+                        int status,
+                        const char *location,
+                        const char *server_header,
+                        bool is_private);
 
 /*
  * Serves a resolved regular file over conn, handling If-Modified-Since (304),

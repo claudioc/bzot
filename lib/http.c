@@ -77,12 +77,16 @@ static const char *status_reason(int status) {
   switch (status) {
     case 200: return "OK";
     case 301: return "Moved Permanently";
+    case 302: return "Found";
     case 304: return "Not Modified";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 410: return "Gone";
     case 431: return "Request Header Fields Too Large";
     case 503: return "Service Unavailable";
     default:  return "Internal Server Error";
@@ -139,9 +143,10 @@ static bool has_root_escape(const char *req_path) {
 
 /*
  * Returns true if any path segment is a dotfile/dot-directory (".git", ".env",
- * ".htpasswd", ...). The "." and ".." segments are not hidden names (they are
- * handled by has_root_escape() and realpath()). A leading "/.well-known/"
- * segment is allowed for ACME challenges, security.txt, etc.
+ * ".htpasswd", ...), or if the first segment is "_redirects" (so redirect rule
+ * files placed in docroot are never served over HTTP). The "." and ".." segments
+ * are not hidden names (they are handled by has_root_escape() and realpath()).
+ * A leading "/.well-known/" segment is allowed for ACME challenges, security.txt, etc.
  */
 static bool has_hidden_segment(const char *path) {
   const char *p = path;
@@ -166,6 +171,9 @@ static bool has_hidden_segment(const char *path) {
       if (!is_well_known) {
         return true;
       }
+    }
+    if (first && len == 10 && memcmp(start, "_redirects", 10) == 0) {
+      return true;
     }
     if (!is_dot_or_dotdot) {
       first = false;
@@ -662,25 +670,35 @@ static void format_date_header(char *buf, size_t buf_size) {
   }
 }
 
-void http_send_error(net_conn_t *conn,
-                     int status,
-                     const char *docroot_real,
-                     bool is_head,
-                     const char *server_header) {
+/*
+ * Sends an HTTP error or 410 Gone response. Serves custom <docroot>/404.html
+ * (for 404) or <docroot>/410.html (for 410) when available, otherwise falls
+ * back to plain text. Emits Cache-Control: private, no-store when is_private
+ * is true.
+ */
+static void send_error_response(net_conn_t *conn,
+                                int status,
+                                const char *docroot_real,
+                                bool is_head,
+                                const char *server_header,
+                                bool is_private) {
   const char *reason = status_reason(status);
   char date_line[HTTP_MAX_DATE + 16];
   format_date_header(date_line, sizeof(date_line));
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
+  const char *cache_line = is_private ? "Cache-Control: private, no-store\r\n" : "";
 
-  /* Serve custom <docroot>/404.html when available */
-  if (status == 404 && docroot_real != NULL) {
+  /* Serve custom <docroot>/404.html or <docroot>/410.html when available */
+  const char *custom_page = (status == 404) ? "404.html" : (status == 410) ? "410.html" : NULL;
+  if (custom_page != NULL && docroot_real != NULL) {
     char candidate[PATH_MAX];
     char resolved[PATH_MAX];
-    int n = snprintf(candidate, sizeof(candidate), "%s/404.html", docroot_real);
+    int n = snprintf(candidate, sizeof(candidate), "%s/%s", docroot_real, custom_page);
     if (n > 0 && (size_t)n < sizeof(candidate) &&
         realpath(candidate, resolved) != NULL &&
-        is_within_docroot(docroot_real, resolved)) {
+        is_within_docroot(docroot_real, resolved) &&
+        !has_hidden_segment(docroot_relative(docroot_real, resolved))) {
       int fd = open(resolved, O_RDONLY | O_NOFOLLOW);
       if (fd >= 0) {
         struct stat st;
@@ -689,14 +707,18 @@ void http_send_error(net_conn_t *conn,
           int hlen = snprintf(
               header,
               sizeof(header),
-              "HTTP/1.1 404 Not Found\r\n"
+              "HTTP/1.1 %d %s\r\n"
               "%s%s" SECURITY_HEADERS
+              "%s"
               "Content-Type: text/html; charset=utf-8\r\n"
               "Content-Length: %lld\r\n"
               "Connection: close\r\n"
               "\r\n",
+              status,
+              reason,
               date_line,
               srv_line,
+              cache_line,
               (long long)st.st_size);
           if (hlen > 0 && (size_t)hlen < sizeof(header)) {
             net_conn_write_all(conn, header, (size_t)hlen);
@@ -742,6 +764,7 @@ void http_send_error(net_conn_t *conn,
         sizeof(header),
         "HTTP/1.1 %d %s\r\n"
         "%s%s" SECURITY_HEADERS
+        "%s"
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %d\r\n"
         "Connection: close\r\n"
@@ -750,6 +773,7 @@ void http_send_error(net_conn_t *conn,
         reason,
         date_line,
         srv_line,
+        cache_line,
         blen);
   }
 
@@ -759,6 +783,22 @@ void http_send_error(net_conn_t *conn,
       net_conn_write_all(conn, body, (size_t)blen);
     }
   }
+}
+
+void http_send_error(net_conn_t *conn,
+                     int status,
+                     const char *docroot_real,
+                     bool is_head,
+                     const char *server_header) {
+  send_error_response(conn, status, docroot_real, is_head, server_header, false);
+}
+
+void http_send_gone(net_conn_t *conn,
+                    const char *docroot_real,
+                    bool is_head,
+                    const char *server_header,
+                    bool is_private) {
+  send_error_response(conn, 410, docroot_real, is_head, server_header, is_private);
 }
 
 void http_send_unauthorized(net_conn_t *conn,
@@ -870,25 +910,44 @@ int http_build_location(const char *path, const char *query, char *out, size_t o
   return 0;
 }
 
-void http_send_redirect(net_conn_t *conn, const char *location, const char *server_header) {
+void http_send_redirect(net_conn_t *conn,
+                        int status,
+                        const char *location,
+                        const char *server_header,
+                        bool is_private) {
+  const char *reason = status_reason(status);
   char date_line[HTTP_MAX_DATE + 16];
   format_date_header(date_line, sizeof(date_line));
   char srv_line[160];
   format_server_header(server_header, srv_line, sizeof(srv_line));
 
-  char header[HTTP_MAX_LOCATION + 512];
+  const char *cache_ctl;
+  if (is_private) {
+    cache_ctl = "private, no-store";
+  } else if (status == 301 || status == 308) {
+    cache_ctl = "public, max-age=3600";
+  } else {
+    cache_ctl = "no-cache";
+  }
+
+  /* Buffer accommodates up to REDIRECTS_MAX_LOCATION (8192 bytes) plus response headers. */
+  char header[8192 + 1024];
   int hlen = snprintf(
       header,
       sizeof(header),
-      "HTTP/1.1 301 Moved Permanently\r\n"
+      "HTTP/1.1 %d %s\r\n"
       "%s%s" SECURITY_HEADERS
       "Location: %s\r\n"
+      "Cache-Control: %s\r\n"
       "Content-Length: 0\r\n"
       "Connection: close\r\n"
       "\r\n",
+      status,
+      reason,
       date_line,
       srv_line,
-      location);
+      location,
+      cache_ctl);
   if (hlen > 0 && (size_t)hlen < sizeof(header)) {
     net_conn_write_all(conn, header, (size_t)hlen);
   }

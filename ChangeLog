@@ -2,6 +2,22 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.7.0 - 2026-12-03
+
+### Features
+- **Redirects & `410 Gone` Engine (`lib/redirects.h`, `lib/redirects.c`, `-r`)**: Opt-in `_redirects` parser and matcher loaded after `-u` privilege drop (CoW-shared across workers), supporting `301` (default), `302`, `307`, `308`, and `410 Gone` in first-match-wins order.
+- **Wildcard `:splat` & Query Modes**: Strict trailing `/*` segment-boundary matching with percent-encoded `:splat` expansion, configurable `preserve` (default, placed before `#fragment`) vs `drop` query modes, and optional `<docroot>/410.html` support (excluded from `-S` indexing alongside `404.html`).
+- **CLI Inspection & Unified Test Flag (`-I`, `-t`)**: Extended `-I` dry-run mode to validate `-r` files and print rule counts (`exact`, `splat`, `gone`, `load_ms`), and unified `-q` and `-t` into `-t <input>` to test either a search query (`-d`/`-S`) or a redirect URL path (`-r`) without opening a socket.
+- **Zero-Downtime Hot-Reload (`SIGHUP`)**: Reloads the `-r` ruleset live alongside the `-S` search index on `SIGHUP`, keeping previous rules intact if the updated file is unreadable or fails validation.
+
+### Security & Hardening
+- **Fail-Fast Validation**: Enforces explicit `drop` whenever a redirect destination contains `?`, requires `-` (with no 4th field) for `410` rules, rejects mid-path/multiple `*` or `:splat`, rejects direct self-loops and unsafe URL schemes, collapses leading slashes on root-relative targets against open redirects, and caps file size (`1 MiB`), rules (`4096`), lines (`4096` bytes), and expanded `Location` (`8192` bytes) using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+- **Source File Protection & Precedence**: Always hides root `/_redirects` and the canonical `-r` file from HTTP `GET`/`HEAD` (`404 Not Found`). Evaluates requests in strict order: `Basic Auth (-A)` -> `Redirects (-r)` -> `/search (-S)` -> `Static files`, emitting `Cache-Control: private, no-store` when `-A` is active (`public, max-age=3600` for `301`/`308` and `no-cache` for `302`/`307` otherwise).
+
+### Tests & Documentation
+- Add C unit tests in `tests/test_unit.c` (`redirects_parse`, `redirects_match`, `redirects_load`, invalid rule rejection, root `/_redirects` hiding, `http_send_redirect`, and `http_send_gone`) verified under `make asan`, plus end-to-end HTTP, Basic Auth, precedence, hiding, CLI `-I`/`-t`, and `SIGHUP` hot-reload tests in `tests/test_server.py`.
+- Document `-r`, `-t`, `-I`, and all `_redirects` syntax, validation, caching, and reload rules in `README.md`.
+
 ## 0.6.0 - 2026-12-02
 
 ### Features

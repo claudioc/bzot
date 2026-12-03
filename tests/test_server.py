@@ -155,7 +155,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.6.0")
+        self.assertEqual(headers["server"], "bzot/0.7.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -444,7 +444,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.6.0 (+tls)" if bzot_has_tls() else "bzot 0.6.0"
+        expected = "bzot 0.7.0 (+tls)" if bzot_has_tls() else "bzot 0.7.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -625,7 +625,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.6.0")
+        self.assertEqual(headers["server"], "bzot/0.7.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -909,7 +909,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.6.0")
+                self.assertEqual(headers.get("server"), "bzot/0.7.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertIn("date", headers)
@@ -1284,7 +1284,7 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             proc.communicate(timeout=3)
             self.assertEqual(proc.returncode, 0)
 
-    # Testing whether bzot -I inspects the docroot index without listening and -q runs a one-shot query.
+    # Testing whether bzot -I inspects the docroot index without listening and -t runs a one-shot query.
     def test_search_inspect_cli(self) -> None:
         res_stats = subprocess.run(
             [BZOT_BIN, "-d", self.docroot, "-I"],
@@ -1302,7 +1302,7 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         self.assertIn("1 noindex", res_stats.stdout)
 
         res_query = subprocess.run(
-            [BZOT_BIN, "-d", self.docroot, "-I", "-q", "server"],
+            [BZOT_BIN, "-d", self.docroot, "-I", "-t", "server"],
             capture_output=True,
             text=True,
             check=True,
@@ -1313,7 +1313,7 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         self.assertIn("/posts/c-server/", res_query.stdout)
 
         res_miss = subprocess.run(
-            [BZOT_BIN, "-d", self.docroot, "-I", "-q", "nonexistentword"],
+            [BZOT_BIN, "-d", self.docroot, "-I", "-t", "nonexistentword"],
             capture_output=True,
             text=True,
             check=True,
@@ -1321,14 +1321,15 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         )
         self.assertIn('Query: "nonexistentword" (0 matches)', res_miss.stdout)
 
-        bad_q = subprocess.run(
-            [BZOT_BIN, "-q", "server"],
+        bad_t = subprocess.run(
+            [BZOT_BIN, "-t", "server"],
             capture_output=True,
             text=True,
             timeout=5,
         )
-        self.assertNotEqual(bad_q.returncode, 0)
-        self.assertIn("-q", bad_q.stderr)
+        self.assertNotEqual(bad_t.returncode, 0)
+        self.assertIn("-t", bad_t.stderr)
+        self.assertIn("-I", bad_t.stderr)
 
         conflict = subprocess.run(
             [BZOT_BIN, "-d", self.docroot, "-I", "-P", "alice"],
@@ -1423,6 +1424,473 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertIn("Search index reloaded:", out)
             self.assertIn("keeping previous index", err)
+
+
+class BzotRedirectsIntegrationTest(unittest.TestCase):
+    """End-to-end tests for _redirects matching, 410 Gone, precedence, hiding, CLI -I/-t, and SIGHUP."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = os.path.join(cls.tmpdir.name, "site")
+        os.makedirs(os.path.join(cls.docroot, "existing"))
+
+        files = {
+            "index.html": b"<html><head><title>Home</title></head><body><p>Welcome</p></body></html>\n",
+            "existing/page.html": (
+                b"<html><head><title>Existing</title></head>"
+                b"<body><p>RedirectShouldWin</p></body></html>\n"
+            ),
+            "_redirects": b"/secret /trap 301\n",
+            "custom.rules": (
+                b"# Redirect rules fixture\n"
+                b"/old /new 301\n"
+                b"/temp /there 302\n"
+                b"/temp-method /here 307\n"
+                b"/perm-method /forever 308\n"
+                b"/anchor /guide#top 301\n"
+                b"/dropped /clean 302 drop\n"
+                b"/promo https://example.com/?ref=blog 302 drop\n"
+                b"/blog/* /articles/:splat 301\n"
+                b"/first-wins /one 301\n"
+                b"/first-wins /two 302\n"
+                b"/existing/page.html /moved-existing 301\n"
+                b"/search /custom-search 302 drop\n"
+                b"/gone - 410\n"
+            ),
+        }
+        for rel, content in files.items():
+            with open(os.path.join(cls.docroot, rel), "wb") as f:
+                f.write(content)
+
+        cls.rules_path = os.path.join(cls.docroot, "custom.rules")
+        cls.port = find_free_port()
+        cls.proc = subprocess.Popen(
+            [BZOT_BIN, "-p", str(cls.port), "-b", HOST, "-d", cls.docroot, "-r", cls.rules_path, "-S"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if cls.proc.poll() is not None:
+                out, err = cls.proc.communicate()
+                raise RuntimeError(f"bzot -r exited early ({cls.proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, cls.port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        cls.proc.kill()
+        raise RuntimeError("Timed out waiting for bzot -r to listen")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.send_signal(signal.SIGTERM)
+        out, err = cls.proc.communicate(timeout=3)
+        cls.tmpdir.cleanup()
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"Expected clean shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
+            )
+        if "Redirects loaded: 13 rules" not in out:
+            raise AssertionError(f"Missing startup redirect stats in stdout: {out!r}")
+
+    def send_raw(self, payload: bytes, port: int | None = None) -> bytes:
+        target_port = port if port is not None else self.port
+        with socket.create_connection((HOST, target_port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    def wait_listen(self, port: int, proc: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise RuntimeError(f"bzot exited early ({proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        proc.kill()
+        raise RuntimeError("Timed out waiting for bzot to listen")
+
+    # Testing whether 301/302/307/308 redirects return expected status lines, Location, headers, and Cache-Control.
+    def test_status_codes_and_cache_control(self) -> None:
+        cases = [
+            (b"GET", b"/old", "HTTP/1.1 301 Moved Permanently", "/new", "public, max-age=3600"),
+            (b"HEAD", b"/old", "HTTP/1.1 301 Moved Permanently", "/new", "public, max-age=3600"),
+            (b"GET", b"/temp", "HTTP/1.1 302 Found", "/there", "no-cache"),
+            (b"GET", b"/temp-method", "HTTP/1.1 307 Temporary Redirect", "/here", "no-cache"),
+            (b"GET", b"/perm-method", "HTTP/1.1 308 Permanent Redirect", "/forever", "public, max-age=3600"),
+        ]
+        for method, path, expected_status, expected_loc, expected_cc in cases:
+            with self.subTest(method=method, path=path):
+                status, headers, body = parse_response(
+                    self.send_raw(method + b" " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(status, expected_status)
+                self.assertEqual(headers.get("location"), expected_loc)
+                self.assertEqual(headers.get("cache-control"), expected_cc)
+                self.assertEqual(headers.get("content-length"), "0")
+                self.assertEqual(headers.get("x-frame-options"), "DENY")
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(body, b"")
+
+    # Testing exact boundary, trailing /* splat, percent-encoding, open-redirect collapse, and first-match-wins.
+    def test_splat_boundary_encoding_and_first_match(self) -> None:
+        status, headers, _ = parse_response(
+            self.send_raw(b"GET /blog/hello%20world/post?p=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(headers.get("location"), "/articles/hello%20world/post?p=1")
+
+        # Empty trailing splat (/blog/ -> /articles/)
+        status_slash, headers_slash, _ = parse_response(
+            self.send_raw(b"GET /blog/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status_slash, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(headers_slash.get("location"), "/articles/")
+
+        # Strict boundary: /blog and /blogger do not match /blog/*
+        for nonmatch in [b"/blog", b"/blogger"]:
+            st, _, _ = parse_response(
+                self.send_raw(b"GET " + nonmatch + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            )
+            self.assertEqual(st, "HTTP/1.1 404 Not Found")
+
+        # Open-redirect leading-slash collapse via splat (/* rule is not here, so check /blog///evil.com -> /articles///evil.com; test root collapse separately)
+        # First-match-wins
+        st_first, hdr_first, _ = parse_response(
+            self.send_raw(b"GET /first-wins HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st_first, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(hdr_first.get("location"), "/one")
+
+    # Testing open-redirect collapse when :splat sits at the start of a root-relative target.
+    def test_open_redirect_leading_slash_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = os.path.join(tmp, "_redirects")
+            with open(rules, "w") as f:
+                f.write("/go/* /:splat 301\n")
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, "-r", rules],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+                status, headers, _ = parse_response(
+                    self.send_raw(
+                        b"GET /go///evil.com/phish HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                        port=port,
+                    )
+                )
+                self.assertEqual(status, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(headers.get("location"), "/evil.com/phish")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=3)
+
+    # Testing preserve (before #fragment) vs drop and explicit drop on destinations containing '?'.
+    def test_query_preserve_and_drop(self) -> None:
+        cases = [
+            (b"/old?utm=1&a=b", "/new?utm=1&a=b"),
+            (b"/anchor?utm=1", "/guide?utm=1#top"),
+            (b"/dropped?utm=1", "/clean"),
+            (b"/promo?utm=1", "https://example.com/?ref=blog"),
+        ]
+        for path, expected_loc in cases:
+            with self.subTest(path=path):
+                _, headers, _ = parse_response(
+                    self.send_raw(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(headers.get("location"), expected_loc)
+
+    # Testing plain-text 410 Gone as well as custom <docroot>/410.html (GET, HEAD, and search exclusion).
+    def test_gone_plain_and_custom_410_html(self) -> None:
+        status, headers, body = parse_response(
+            self.send_raw(b"GET /gone HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 410 Gone")
+        self.assertEqual(headers.get("content-type"), "text/plain; charset=utf-8")
+        self.assertEqual(body, b"410 Gone\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "410.html"), "wb") as f:
+                f.write(b"<html><head><title>Gone Page</title></head><body><p>GoneSecretToken</p></body></html>\n")
+            rules = os.path.join(tmp, "_redirects")
+            with open(rules, "w") as f:
+                f.write("/retired - 410\n")
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, "-r", rules, "-S"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+                st_get, hdr_get, body_get = parse_response(
+                    self.send_raw(b"GET /retired HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_get, "HTTP/1.1 410 Gone")
+                self.assertEqual(hdr_get.get("content-type"), "text/html; charset=utf-8")
+                self.assertIn(b"GoneSecretToken", body_get)
+
+                st_head, hdr_head, body_head = parse_response(
+                    self.send_raw(b"HEAD /retired HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_head, "HTTP/1.1 410 Gone")
+                self.assertEqual(hdr_head.get("content-length"), hdr_get.get("content-length"))
+                self.assertEqual(body_head, b"")
+
+                # 410.html must be excluded from the -S search index
+                st_s, _, body_s = parse_response(
+                    self.send_raw(b"GET /search?q=gonesecrettoken HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_s, "HTTP/1.1 200 OK")
+                self.assertEqual(json.loads(body_s.decode("utf-8"))["total"], 0)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=3)
+
+    # Testing whether root /_redirects and canonical -r custom file both return 404 on GET/HEAD.
+    def test_redirects_files_are_hidden_over_http(self) -> None:
+        for method in [b"GET", b"HEAD"]:
+            for path in [b"/_redirects", b"/custom.rules", b"/existing/../_redirects"]:
+                with self.subTest(method=method, path=path):
+                    status, _, _ = parse_response(
+                        self.send_raw(method + b" " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    )
+                    self.assertEqual(status, "HTTP/1.1 404 Not Found")
+
+    # Testing precedence: redirects beat static files and -S /search; Basic Auth -A runs before redirects.
+    def test_precedence_static_search_and_basic_auth(self) -> None:
+        st_static, hdr_static, _ = parse_response(
+            self.send_raw(b"GET /existing/page.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st_static, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(hdr_static.get("location"), "/moved-existing")
+
+        st_search, hdr_search, _ = parse_response(
+            self.send_raw(b"GET /search?q=welcome HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st_search, "HTTP/1.1 302 Found")
+        self.assertEqual(hdr_search.get("location"), "/custom-search")
+
+        # Basic Auth precedence: 401 without creds, private no-store redirect/410 with creds
+        with tempfile.TemporaryDirectory() as tmp:
+            htpath = os.path.join(tmp, "htpasswd")
+            p_res = subprocess.run(
+                [BZOT_BIN, "-P", "alice", "-A", htpath],
+                input="s3cret\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+
+            rules = os.path.join(tmp, "_redirects")
+            with open(rules, "w") as f:
+                f.write("/old /new 301\n/gone - 410\n")
+
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, "-A", htpath, "-r", rules],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+                auth_hdr = (
+                    b"Authorization: Basic "
+                    + base64.b64encode(b"alice:s3cret")
+                    + b"\r\n"
+                )
+
+                st_unauth, _, _ = parse_response(
+                    self.send_raw(b"GET /old HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_unauth, "HTTP/1.1 401 Unauthorized")
+
+                st_auth, hdr_auth, _ = parse_response(
+                    self.send_raw(
+                        b"GET /old HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + b"\r\n",
+                        port=port,
+                    )
+                )
+                self.assertEqual(st_auth, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdr_auth.get("location"), "/new")
+                self.assertEqual(hdr_auth.get("cache-control"), "private, no-store")
+
+                st_gone, hdr_gone, _ = parse_response(
+                    self.send_raw(
+                        b"GET /gone HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + b"\r\n",
+                        port=port,
+                    )
+                )
+                self.assertEqual(st_gone, "HTTP/1.1 410 Gone")
+                self.assertEqual(hdr_gone.get("cache-control"), "private, no-store")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=3)
+
+    # Testing whether SIGHUP reloads -r rules live and keeps previous rules when the edited file is invalid.
+    def test_redirects_sighup_hot_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = os.path.join(tmp, "_redirects")
+            with open(rules, "w") as f:
+                f.write("/v1 /target-v1 301\n")
+
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, "-r", rules],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+                st1, hdr1, _ = parse_response(
+                    self.send_raw(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st1, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdr1.get("location"), "/target-v1")
+
+                with open(rules, "w") as f:
+                    f.write("/v1 /target-v2 302\n/v2 /target-v2 308\n")
+                proc.send_signal(signal.SIGHUP)
+
+                reload_deadline = time.monotonic() + 2.0
+                reloaded = False
+                while time.monotonic() < reload_deadline:
+                    st2, hdr2, _ = parse_response(
+                        self.send_raw(b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                    )
+                    if st2 == "HTTP/1.1 308 Permanent Redirect":
+                        self.assertEqual(hdr2.get("location"), "/target-v2")
+                        reloaded = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(reloaded, "Timed out waiting for SIGHUP redirects reload")
+
+                # Invalid rules on reload: server must stay up and keep previous rules
+                with open(rules, "w") as f:
+                    f.write("/bad https://example.com/?a=1 302\n")
+                proc.send_signal(signal.SIGHUP)
+                time.sleep(0.3)
+
+                st_kept, hdr_kept, _ = parse_response(
+                    self.send_raw(b"GET /v1 HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_kept, "HTTP/1.1 302 Found")
+                self.assertEqual(hdr_kept.get("location"), "/target-v2")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("Redirects reloaded:", out)
+            self.assertIn("keeping previous rules", err)
+
+    # Testing CLI dry-run inspection (-r -I), URL testing (-t), and fail-fast validation errors.
+    def test_redirects_cli_inspect_and_validation(self) -> None:
+        res_stats = subprocess.run(
+            [BZOT_BIN, "-r", self.rules_path, "-I"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertEqual(res_stats.returncode, 0, res_stats.stderr)
+        self.assertIn("Redirects inspection for", res_stats.stdout)
+        self.assertIn("Total rules       : 13", res_stats.stdout)
+        self.assertNotIn("Search index inspection", res_stats.stdout)
+
+        res_match = subprocess.run(
+            [BZOT_BIN, "-r", self.rules_path, "-I", "-t", "/old?a=1"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertEqual(res_match.returncode, 0, res_match.stderr)
+        self.assertIn('Test: "/old?a=1" -> 301 /new?a=1 (line 2)', res_match.stdout)
+
+        res_gone = subprocess.run(
+            [BZOT_BIN, "-r", self.rules_path, "-I", "-t", "/gone"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertEqual(res_gone.returncode, 0, res_gone.stderr)
+        self.assertIn('Test: "/gone" -> 410 Gone (line 14)', res_gone.stdout)
+
+        res_nomatch = subprocess.run(
+            [BZOT_BIN, "-r", self.rules_path, "-I", "-t", "/unmatched"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertEqual(res_nomatch.returncode, 0, res_nomatch.stderr)
+        self.assertIn('Test: "/unmatched" -> no match', res_nomatch.stdout)
+
+        # Combined -S and -r stats inspection works without -t
+        both_stats = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-S", "-r", self.rules_path, "-I"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertEqual(both_stats.returncode, 0, both_stats.stderr)
+        self.assertIn("Search index inspection for", both_stats.stdout)
+        self.assertIn("Redirects inspection for", both_stats.stdout)
+
+        # Invalid CLI flag combinations
+        no_inspect = subprocess.run(
+            [BZOT_BIN, "-r", self.rules_path, "-t", "/old"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertNotEqual(no_inspect.returncode, 0)
+        self.assertIn("-I", no_inspect.stderr)
+
+        ambiguous_test = subprocess.run(
+            [BZOT_BIN, "-d", self.docroot, "-S", "-r", self.rules_path, "-I", "-t", "/old"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        self.assertNotEqual(ambiguous_test.returncode, 0)
+        self.assertIn("-S", ambiguous_test.stderr)
+        self.assertIn("-r", ambiguous_test.stderr)
+
+        # Invalid redirects file must fail fast in both -I and server startup
+        with tempfile.NamedTemporaryFile("w", suffix=".rules") as bad_file:
+            bad_file.write("/promo https://example.com/?a=1 302\n")
+            bad_file.flush()
+
+            bad_inspect = subprocess.run(
+                [BZOT_BIN, "-r", bad_file.name, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            self.assertNotEqual(bad_inspect.returncode, 0)
+            self.assertIn("drop", bad_inspect.stderr)
+
+            bad_srv = subprocess.run(
+                [BZOT_BIN, "-d", self.docroot, "-r", bad_file.name],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            self.assertNotEqual(bad_srv.returncode, 0)
+            self.assertIn("drop", bad_srv.stderr)
 
 
 if __name__ == "__main__":

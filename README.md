@@ -2,7 +2,26 @@
 
 A small, hardened HTTP/HTTPS static web server written in C, built for serving personal sites and static blogs without dragging a framework or a megabyte of dependencies onto a VPS.
 
-It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, and an opt-in in-memory full-text search engine with `SIGHUP` hot-reload.
+It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, `_redirects` / `410 Gone` rules (`-r`), and an opt-in in-memory full-text search engine (`-S`), both hot-reloadable with `SIGHUP`.
+
+## Contents
+
+- [Why?](#why)
+- [Build and Run](#build-and-run)
+  - [Basic Authentication](#basic-authentication)
+  - [Static Serving Behavior](#static-serving-behavior)
+- [Full-Text Search Engine](#full-text-search-engine)
+  - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
+  - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
+  - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
+  - [Algorithm and Design Approach](#algorithm-and-design-approach)
+- [Redirects (`_redirects`)](#redirects-_redirects)
+  - [Rule Format & Strict Validation](#rule-format--strict-validation)
+  - [Request Precedence, Caching, Hiding & Reload](#request-precedence-caching-hiding--reload)
+- [Running Tests](#running-tests)
+- [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
+- [Goals](#goals)
+- [Status](#status)
 
 ## Why?
 
@@ -61,7 +80,7 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.6.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.7.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -70,8 +89,9 @@ CLI options:
 - `-P <user>`: Generate a bcrypt hash (`$2y$10$...`) for `<user>` and write/update the `-A` file (or print `user:hash` to stdout if `-A` is omitted)
 - `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
 - `-S`: Enable the built-in in-memory full-text search endpoint (`/search`)
-- `-I`: Dry-run search index build for `-d <docroot>`, print index statistics, and exit without binding a socket
-- `-q <query>`: Run a one-shot test search query during `-I` inspection (requires `-I`)
+- `-r <file>`: Load URL redirect and `410 Gone` rules from `<file>`
+- `-I`: Dry-run inspection for `-d <docroot>` and/or `-r <file>`, print stats, and exit without binding a socket
+- `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, or a URL path with optional `?query` for `-r`; requires `-I` and cannot be combined with both `-S` and `-r`)
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -109,11 +129,11 @@ Security notes:
 - Supports `GET` and `HEAD` (`405 Method Not Allowed` for other methods).
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
-- Hides dotfiles and dot-directories such as `.git/` or `.env` (`404 Not Found`); `/.well-known/` is still served.
+- Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects` and the canonical `-r` file (`404 Not Found`); `/.well-known/` is still served.
 - Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
 - Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), and `X-Content-Type-Options: nosniff` on every response.
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
-- Serves `<docroot>/404.html` on missing files when present, otherwise a plain-text `404 Not Found`.
+- Serves `<docroot>/404.html` on missing files (`404`) and `<docroot>/410.html` on `410 Gone` rules when present, otherwise plain-text responses.
 - Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
 - Requires a single valid `Host` header on HTTP/1.1 requests and accepts both origin-form (`/path`) and absolute-form (`http(s)://host/path`) request targets.
 - Streams files in 16 KiB chunks over plain TCP or TLS.
@@ -171,7 +191,7 @@ Endpoint behavior:
 - **Strict JSON escaping**: Escapes quotes, backslashes, and control characters, and replaces invalid UTF-8 byte sequences (e.g. raw `%FF` in `q`) with `U+FFFD` so responses are always valid UTF-8 JSON.
 - **Bad query syntax**: Invalid percent-escapes or null bytes (`%00`) in `q` or `limit` return `400 Bad Request`. Empty or sub-2-character queries return `200 OK` with `"total":0,"results":[]`.
 
-### CLI Dry-Run Inspection (`-I` and `-q`)
+### CLI Dry-Run Inspection (`-I` and `-t`)
 
 Inspect how `bzot` crawls and indexes a document root, check RAM usage, and test queries directly from the terminal without opening a listening socket or requiring TLS/auth/root privileges:
 
@@ -180,7 +200,7 @@ Inspect how `bzot` crawls and indexes a document root, check RAM usage, and test
 ./bzot -d /path/to/site -I
 
 # Index and run a test query against the result
-./bzot -d /path/to/site -I -q "server"
+./bzot -d /path/to/site -I -t "server"
 ```
 
 Example output:
@@ -217,7 +237,7 @@ sudo systemctl reload bzot
    When `-S` is enabled, the parent process crawls the document root once at startup (after dropping privileges with `-u` and before entering the `accept()`/`fork()` loop). Because forked workers only read the index, the OS shares its physical memory pages across all worker processes via Copy-on-Write with zero per-request disk I/O or lock contention.
 2. **Document Discovery, URL Mapping & Privacy**:
    - Recursively walks the document root for regular `.html` files (up to directory depth `32`, `65536` discovered files sorted lexicographically before capping at `4096` indexed documents for deterministic selection).
-   - Skips symlinks (`lstat` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), dotfiles/dot-directories, root `404.html`, and pages containing `<meta name="robots" content="...noindex...">`.
+   - Skips symlinks (`lstat` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), dotfiles/dot-directories, root `404.html` / `410.html`, and pages containing `<meta name="robots" content="...noindex...">`.
    - Maps exact lowercase `index.html` to `/` and `dir/index.html` to `/dir/` (leaving e.g. `dir/Index.html` as `/dir/Index.html`, matching static file serving), and percent-encodes special URL bytes (spaces, `#`, `%`, non-ASCII).
    - **Privacy caveat**: Any `.html` file inside `<docroot>` that is not in a dot-directory becomes discoverable through `/search` even if nothing links to it. Add `<meta name="robots" content="noindex">` (or keep drafts out of `<docroot>`) to exclude it.
    - **Route shadowing**: When `-S` is enabled, `/search` always routes to the search endpoint and shadows any static `search` or `search/index.html` inside `<docroot>` (logged as a warning on `stderr` at startup).
@@ -242,6 +262,66 @@ sudo systemctl reload bzot
    - Generates a ~160-byte plain-text snippet from extracted `<body>` text centered around the first matching body word (or starting from byte `0` for title-only matches), snapped cleanly to UTF-8 codepoint and word boundaries with `...` ellipses when trimmed.
 7. **Protective Resource Caps**:
    - Maximum `65536` discovered files, `4096` indexed documents, `2 MiB` per `.html` file, `64 MiB` total extracted text RAM budget, directory recursion depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`. Warnings are printed to `stderr` whenever files or pages are skipped by any cap.
+
+## Redirects (`_redirects`)
+
+`bzot` supports opt-in URL redirects and `410 Gone` rules loaded from a plain-text `_redirects` file with `-r <file>`:
+
+```sh
+./bzot -p 8081 -d /path/to/site -r /path/to/site/_redirects
+```
+
+### Rule Format & Strict Validation
+
+Each non-empty line (outside `#` full-line or whitespace-preceded inline comments) has the syntax:
+
+```text
+source  destination  [status [preserve|drop]]
+```
+
+Example:
+
+```text
+# Legacy pages
+/old-page        /new-page                301
+/temp-notice     /maintenance             302
+/anchor          /guide#install           301
+/promo           https://example.com/?ref=blog  302  drop
+
+# Trailing wildcard splat
+/blog/*          /articles/:splat         301
+
+# Permanently removed content (410 Gone)
+/retired-post    -                        410
+```
+
+Rules are validated strictly at startup and on `SIGHUP` (fail-fast: malformed files fail startup, or preserve the previous ruleset on reload):
+
+- **Supported status codes**: `301` (default when omitted), `302`, `307`, `308`, and `410` (internal `200` rewrites are not supported).
+- **`410 Gone` must use `-` and omit the 4th field**: A `410` rule MUST write `-` as its destination placeholder (`source - 410`) and MUST NOT specify a query mode (`preserve`/`drop`). Requiring `-` avoids fake unused targets and keeps every line unambiguously 3-token or 4-token structured. Non-`410` rules cannot use `-` as destination.
+- **Query handling (`preserve` / `drop`)**: When omitted, redirects default to `preserve` (forwarding the incoming request's raw query string, inserted before any `#fragment` on the destination). Use `drop` to discard the incoming query string.
+- **Destinations containing `?` MUST specify `drop`**: If `destination` already includes a query string (for example `https://example.com/?ref=blog`), the 4th field MUST explicitly be `drop`. Preserving incoming parameters while appending or merging onto a destination query string produces ambiguous behavior, so `bzot` rejects `?` targets without `drop` at parse time.
+- **Strict trailing `/*` and `:splat` syntax**: Wildcard matching is intentionally restricted to a trailing `/*` suffix (no mid-path `*`, no `/prefix*`, and at most one `*`). Matching obeys strict segment boundaries: `/blog/*` matches `/blog/` (empty splat) and `/blog/2026/post`, but NOT `/blog` or `/blogger`. At most one `:splat` placeholder may appear in `destination` (and only when `source` ends with `/*`). Captured `:splat` text is percent-encoded cleanly on substitution, and root-relative destinations collapse repeated leading slashes (`///evil.com` -> `/evil.com`) to prevent open redirects.
+- **Safety & self-loop checks**: Sources must start with `/` and cannot contain `?` or `#`. Destinations must start with `/` (never `//`) or `http://`/`https://` (with a valid host start). Direct self-loops (such as `/a /a 301`, `/blog/* /blog/:splat 301`, or `/blog/* /blog/ 301`) are rejected.
+- **Limits**: Regular file opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks rejected), max `1 MiB` file size, max `4096` rules, max `4096`-byte lines, and max `8192`-byte expanded `Location`.
+
+### Request Precedence, Caching, Hiding & Reload
+
+- **Evaluation order**: `Basic Auth (-A)` -> `Redirects (-r, first match wins)` -> `/search (-S)` -> `Static files`. Unauthenticated callers receive `401 Unauthorized` before redirect rules are tested. A matching redirect rule takes precedence over static files and `/search`.
+- **Cache-Control**: Permanent redirects (`301`, `308`) emit `Cache-Control: public, max-age=3600`; temporary redirects (`302`, `307`) emit `Cache-Control: no-cache`; when Basic Auth (`-A`) is active, all redirects and `410` responses emit `Cache-Control: private, no-store`.
+- **Custom `410.html`**: On a `410` rule, `bzot` serves `<docroot>/410.html` if present (otherwise plain-text `410 Gone\n`), and automatically excludes root `410.html` from the `-S` search index.
+- **Source protection (`404`)**: Root `/_redirects` is always hidden from HTTP `GET`/`HEAD` (even if `-r` points elsewhere or is omitted), and the canonical `-r` file itself is also blocked (`404 Not Found`) if placed anywhere under `<docroot>`.
+- **Dry-run & CLI testing (`-I`, `-t`)**: Validate a rules file and test individual paths (with optional query strings) before deploying:
+
+```sh
+# Validate rules and print rule counts
+./bzot -r /path/to/_redirects -I
+
+# Test how a URL path + query resolves
+./bzot -r /path/to/_redirects -I -t "/blog/hello?utm=1"
+```
+
+- **Hot-reload (`SIGHUP`)**: Loaded after `-u` privilege drop (CoW-shared across workers) and reloaded live on `SIGHUP` alongside `-S`, keeping the previous ruleset intact if the file fails validation.
 
 ## Running Tests
 
@@ -294,7 +374,7 @@ sudo systemctl status bzot
 journalctl -u bzot -f
 ```
 
-Add `-S` to `ExecStart` to enable `/search`, and run `sudo systemctl reload bzot` after deploying new pages to trigger a zero-downtime `SIGHUP` search index rebuild.
+Add `-S` to `ExecStart` to enable `/search` and/or `-r /path/to/_redirects` to enable redirects, and run `sudo systemctl reload bzot` after deploying updates to trigger a zero-downtime `SIGHUP` reload of the search index and redirect rules.
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
@@ -323,4 +403,5 @@ Also[segmentation fault]
 - [x] Parse HTTP/1.1 requests and serve static files
 - [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide
 - [x] HTTP Basic Authentication (`htpasswd` bcrypt compatibility and `bzot -P` hash generator)
-- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint, `-I`/`-q` CLI inspector, and `SIGHUP` hot-reload)
+- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint, `-I`/`-t` CLI inspector, and `SIGHUP` hot-reload)
+- [x] Redirects & `410 Gone` engine (`-r` `_redirects` rules, `-I`/`-t` CLI tester, and `SIGHUP` hot-reload)

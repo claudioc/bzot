@@ -951,7 +951,7 @@ static bool scan_dir(const char *docroot_real,
         return false;
       }
     } else if (S_ISREG(st.st_mode)) {
-      if (depth == 0 && strcasecmp(name, "404.html") == 0) {
+      if (depth == 0 && (strcasecmp(name, "404.html") == 0 || strcasecmp(name, "410.html") == 0)) {
         continue;
       }
       if (!ends_with_html_icase(name)) {
