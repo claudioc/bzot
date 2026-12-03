@@ -22,6 +22,7 @@
 #include "lib/http.h"
 #include "lib/mem.h"
 #include "lib/net.h"
+#include "lib/redirects.h"
 #include "lib/search.h"
 
 #include <assert.h>
@@ -1207,6 +1208,178 @@ static void test_http_send_search_json(void) {
   assert(hbody[4] == '\0');
 }
 
+/* Testing whether redirects_parse, redirects_load, and redirects_match handle all valid rule variants safely. */
+static void test_redirects_parse_and_match(void) {
+  const char *rules =
+      "# Header comment\r\n"
+      "\r\n"
+      "/first-only /win-first 302 # inline comment\n"
+      "/first-only /lose-second 301\n"
+      "/default-perm /target\n"
+      "/temp-307 /moved-307 307\n"
+      "/perm-308 /moved-308 308\n"
+      "/gh https://github.com/claudioc 302 drop\n"
+      "/promo https://example.com/?ref=blog 302 drop\n"
+      "/with-hash /guide#section 301 preserve\n"
+      "/gone - 410\n"
+      "/blog/* /posts/:splat 301\n"
+      "/legacy/* /archive/ 302 drop\n"
+      "/go/* /:splat 302\n";
+
+  redirect_table_t *tbl = redirects_parse(rules, strlen(rules), "test_rules");
+  assert(tbl != NULL);
+  assert(redirects_count(tbl) == 12);
+
+  redirects_stats_t st;
+  redirects_get_stats(tbl, &st);
+  assert(st.total_rules == 12);
+  assert(st.exact_rules == 9);
+  assert(st.splat_rules == 3);
+  assert(st.gone_rules == 1);
+  assert(st.load_ms >= 0.0);
+
+  redirect_match_t m;
+  /* First-match-wins */
+  assert(redirects_match(tbl, "/first-only", NULL, &m) == 1);
+  assert(m.status == 302);
+  assert(strcmp(m.location, "/win-first") == 0);
+  assert(m.rule_line == 3);
+
+  /* Strict exact matching: trailing slash does not match */
+  assert(redirects_match(tbl, "/default-perm/", NULL, &m) == 0);
+  assert(redirects_match(tbl, "/default-perm", "a=1&b=2", &m) == 1);
+  assert(m.status == 301);
+  assert(strcmp(m.location, "/target?a=1&b=2") == 0);
+
+  /* 307 / 308 */
+  assert(redirects_match(tbl, "/temp-307", NULL, &m) == 1);
+  assert(m.status == 307 && strcmp(m.location, "/moved-307") == 0);
+  assert(redirects_match(tbl, "/perm-308", NULL, &m) == 1);
+  assert(m.status == 308 && strcmp(m.location, "/moved-308") == 0);
+
+  /* drop query mode & destination with ? */
+  assert(redirects_match(tbl, "/gh", "utm=123", &m) == 1);
+  assert(m.status == 302 && strcmp(m.location, "https://github.com/claudioc") == 0);
+  assert(redirects_match(tbl, "/promo", "utm=123", &m) == 1);
+  assert(m.status == 302 && strcmp(m.location, "https://example.com/?ref=blog") == 0);
+
+  /* Query inserted before #fragment */
+  assert(redirects_match(tbl, "/with-hash", "k=v", &m) == 1);
+  assert(m.status == 301 && strcmp(m.location, "/guide?k=v#section") == 0);
+
+  /* 410 Gone */
+  assert(redirects_match(tbl, "/gone", "x=1", &m) == 1);
+  assert(m.status == 410 && m.location[0] == '\0');
+
+  /* Splat boundary + percent encoding */
+  assert(redirects_match(tbl, "/blog", NULL, &m) == 0);
+  assert(redirects_match(tbl, "/blogger", NULL, &m) == 0);
+  assert(redirects_match(tbl, "/blog/", NULL, &m) == 1);
+  assert(m.status == 301 && strcmp(m.location, "/posts/") == 0);
+  assert(redirects_match(tbl, "/blog/2026/my post?q#f", "tag=c", &m) == 1);
+  assert(m.status == 301 && strcmp(m.location, "/posts/2026/my%20post%3Fq%23f?tag=c") == 0);
+
+  /* Splat without :splat + drop */
+  assert(redirects_match(tbl, "/legacy/old/a", "foo=bar", &m) == 1);
+  assert(m.status == 302 && strcmp(m.location, "/archive/") == 0);
+
+  /* Leading-slash open-redirect collapse on splat */
+  assert(redirects_match(tbl, "/go///evil.com", NULL, &m) == 1);
+  assert(m.status == 302 && strcmp(m.location, "/evil.com") == 0);
+
+  /* NULL / zero stats guard */
+  redirects_get_stats(NULL, &st);
+  assert(st.total_rules == 0 && st.gone_rules == 0);
+
+  redirects_free(tbl);
+
+  /* File loading + O_NOFOLLOW symlink rejection */
+  char tmp_template[] = "/tmp/bzot_redir_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+  char rfile[PATH_MAX + 32];
+  char lfile[PATH_MAX + 32];
+  assert((size_t)snprintf(rfile, sizeof(rfile), "%s/_redirects", tmpdir) < sizeof(rfile));
+  assert((size_t)snprintf(lfile, sizeof(lfile), "%s/link_redirects", tmpdir) < sizeof(lfile));
+  FILE *f = fopen(rfile, "w");
+  assert(f != NULL);
+  fputs("/a /b 301\n", f);
+  fclose(f);
+  assert(symlink(rfile, lfile) == 0);
+
+  redirect_table_t *ftbl = redirects_load(rfile);
+  assert(ftbl != NULL);
+  assert(redirects_count(ftbl) == 1);
+  assert(redirects_match(ftbl, "/a", NULL, &m) == 1 && strcmp(m.location, "/b") == 0);
+  redirects_free(ftbl);
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+  dup2(devnull, STDERR_FILENO);
+  redirect_table_t *ltbl = redirects_load(lfile);
+  dup2(saved_err, STDERR_FILENO);
+  close(devnull);
+  close(saved_err);
+  assert(ltbl == NULL);
+
+  unlink(lfile);
+  unlink(rfile);
+  rmdir(tmpdir);
+}
+
+/* Testing whether redirects_parse fails fast on malformed, ambiguous, or unsafe redirect rules. */
+static void test_redirects_parse_rejects_invalid(void) {
+  const char *bad_cases[] = {
+      "/promo https://example.com/?ref=blog 302\n",
+      "/promo https://example.com/?ref=blog 302 preserve\n",
+      "/gone /somewhere 410\n",
+      "/gone - 410 drop\n",
+      "/gone - 410 preserve\n",
+      "/rewrite /other 200\n",
+      "/missing /nope 404\n",
+      "/a /b 301 bogusmode\n",
+      "no-leading-slash /b 301\n",
+      "/src?q=1 /b 301\n",
+      "/src#frag /b 301\n",
+      "/a/*/b /dest/:splat 301\n",
+      "/blog* /posts/:splat 301\n",
+      "/a/*/* /b/:splat 301\n",
+      "/a //evil.com 301\n",
+      "/a javascript:alert(1) 302\n",
+      "/a https:// 302\n",
+      "/a - 301\n",
+      "/exact /dest/:splat 301\n",
+      "/a/* /b/:splat/:splat 301\n",
+      "/self /self 301\n",
+      "/blog/* /blog/:splat 301\n",
+      "/blog/* /blog/ 301\n",
+      "/onlyone\n",
+      "/a /b 301 drop extra\n",
+  };
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+
+  for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+    dup2(devnull, STDERR_FILENO);
+    redirect_table_t *tbl = redirects_parse(bad_cases[i], strlen(bad_cases[i]), "bad_case");
+    dup2(saved_err, STDERR_FILENO);
+    assert(tbl == NULL);
+  }
+
+  /* Embedded NUL byte must also be rejected */
+  const char with_nul[] = "/a /b 301\0extra";
+  dup2(devnull, STDERR_FILENO);
+  redirect_table_t *ntbl = redirects_parse(with_nul, sizeof(with_nul) - 1, "nul_case");
+  dup2(saved_err, STDERR_FILENO);
+  assert(ntbl == NULL);
+
+  close(devnull);
+  close(saved_err);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1232,6 +1405,8 @@ int main(void) {
   test_search_extract_broken_html();
   test_search_index_and_query();
   test_search_hardening();
+  test_redirects_parse_and_match();
+  test_redirects_parse_rejects_invalid();
 
   puts("All C unit tests passed.");
   return 0;

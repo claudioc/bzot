@@ -80,5 +80,19 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [x] `SIGHUP` hot-reload integration test
 - [x] Update `README.md` (including CLI `-S`, `-I`, `-q`, JSON endpoint, `SIGHUP` reload, and a dedicated section describing the search engine algorithm, approach, unlinked-page privacy/`noindex`, `/search` shadowing, `<nav>`/`<footer>` exclusion, Latin-1 accent scope, 2-char minimum / 3-char prefix rule, RAM/expansion caps, and malformed-HTML recovery including unbalanced quotes), `ChangeLog`, and bump version to `0.6.0`
 
+## Phase 7: Redirects (`_redirects`)
+
+### Phase 7.1: Offline Redirects Engine (`lib/redirects`)
+- [x] Strict `_redirects` parser (`source destination [status [preserve|drop]]`, `#` comments, `301`/`302`/`307`/`308` + `410` with required `-` destination, required explicit `drop` when destination contains `?`, trailing `/*` and single `:splat` validation, direct self-loop & unsafe-scheme rejection, `1 MiB` / `4096`-rule cap, FIFO/symlink-safe `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` file reader)
+- [x] First-match-wins matcher with strict exact matching, percent-encoded `:splat` substitution, leading-slash open-redirect collapse, and `preserve`/`drop` query handling (`redirects_load`, `redirects_parse`, `redirects_match`, `redirects_get_stats`, `redirects_free`)
+- [x] C unit tests in `tests/test_unit.c` verified under `make asan`
+
+### Phase 7.2: HTTP/CLI Wiring, `SIGHUP` Reload, Docs & Release (`0.7.0`)
+- [ ] Opt-in `-r <redirects_file>` CLI flag loaded after `-u` privilege drop (CoW shared across workers), hiding the canonical `-r` file and root `/_redirects` from static HTTP serving (`404`)
+- [ ] Generalized `301`/`302`/`307`/`308` redirect responses with `Cache-Control` (`public, max-age=3600` permanent / `no-cache` temporary / `private, no-store` with `-A`), optional `<docroot>/410.html` on `410 Gone`, and precedence `Basic Auth -> Redirects -> /search -> Static`
+- [ ] Extend `-I` inspect mode for `-r <file>` stats and add `-t <path>` CLI dry-run URL tester
+- [ ] Reload `-r` ruleset on `SIGHUP` alongside `-S` (preserving previous rules on read/parse error)
+- [ ] Python integration tests (`TLS=1` and `TLS=0`), dedicated Redirects section in `README.md` (explicitly documenting `?`+`drop`, `410` `-` syntax, and `*`/`:splat` rules), `ChangeLog`, and version bump to `0.7.0`
+
 ## Future Ideas (maybe)
 - [ ] Minimal dynamic endpoints (e.g. blog comments?)
