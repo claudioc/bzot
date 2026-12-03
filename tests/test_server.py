@@ -1885,7 +1885,17 @@ class BzotRedirectsIntegrationTest(unittest.TestCase):
             self.assertIn("drop", bad_inspect.stderr)
 
             bad_srv = subprocess.run(
-                [BZOT_BIN, "-d", self.docroot, "-r", bad_file.name],
+                [
+                    BZOT_BIN,
+                    "-p",
+                    str(find_free_port()),
+                    "-b",
+                    HOST,
+                    "-d",
+                    self.docroot,
+                    "-r",
+                    bad_file.name,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=2,
