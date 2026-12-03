@@ -13,8 +13,9 @@ All notable changes to `bzot` are documented in this file.
 - Always hides root `/bzot.conf` and the canonical `-f` config file from static HTTP serving (`404 Not Found`), and rejects combining `-f` with `-P`.
 
 ### Tests & Documentation
-- Add C unit tests in `tests/test_unit.c` (`config_parse`, `config_load`, `config_apply`, symlink/syntax rejection, `/bzot.conf` hiding) verified under `make asan`, plus end-to-end `-f`, CLI override, `-I` resolved path, `-f -P` rejection, `404` hiding, and `SIGHUP` tests in `tests/test_server.py`.
-- Document `-f` and the `[server]` syntax/precedence rules in `README.md`, split Phase 4 in `TODO.md` into `4.1` and `4.2`, and bump version to `0.10.0`.
+- Extract shared bounded regular-file reader (`lib/fs.h`, `lib/fs.c`), unify CLI/config validators (including eager `-b` IPv4 validation under `-I`), share HTTP response preamble/target splitting/percent-encoding helpers and docroot resolution, and consolidate search tokenization in `lib/search.c`.
+- Add C unit tests in `tests/test_unit.c` (`config_parse`, `config_load`, `config_apply`, symlink/syntax rejection, `/bzot.conf` hiding, `fs_read_file`, shared validators, `http_split_target`) verified under `make asan`, plus end-to-end `-f`, CLI override, `-I` resolved path, `-f -P` rejection, eager `-b` validation, `404` hiding, and `SIGHUP` tests in `tests/test_server.py`.
+- Document `-f` and the `[server]` syntax/precedence rules in `README.md`, split Phase 4 in `TODO.md` into `4.1` and `4.2`, update file header taglines to `"Bzot - The HTTP Server that searches"`, and bump version to `0.10.0`.
 
 ## 0.9.0 - 2026-12-03
 

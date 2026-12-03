@@ -2567,6 +2567,16 @@ class BzotConfigFileIntegrationTest(unittest.TestCase):
             self.assertIn("-f", bad_fp.stderr)
             self.assertIn("-P", bad_fp.stderr)
 
+            # 4b. Eager CLI -b IPv4 validation catches bad addresses even under -I
+            bad_bind = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-b", "not-an-ip", "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(bad_bind.returncode, 0)
+            self.assertIn("Invalid bind address", bad_bind.stderr)
+
             # 5. Cross-field validation after merge: auth_realm without auth_file fails, passes if -A supplied
             realm_only_conf = os.path.join(tmp_real, "realm_only.conf")
             with open(realm_only_conf, "w", encoding="utf-8") as f:

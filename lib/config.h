@@ -107,4 +107,23 @@ void config_apply(const config_doc_t *doc, bzot_config_t *cfg, bool *auth_realm_
 /* Frees all memory associated with doc. Safe to call with NULL. */
 void config_free(config_doc_t *doc);
 
+/* Parses a port string strictly as ASCII digits in [1..65535]. */
+bool config_parse_port(const char *val, int *out_port);
+
+/* Validates an IPv4 dotted-quad bind address via inet_pton(AF_INET). */
+bool config_validate_bind_addr(const char *val);
+
+/*
+ * Validates a Server header identity string (non-NULL, at most
+ * CONFIG_MAX_SERVER_ID_LEN bytes, printable ASCII 0x20..0x7E only; empty
+ * string is valid and disables emitting the Server header).
+ */
+bool config_validate_server_id(const char *val);
+
+/* Parses an access log mode token ("anon", "errors", "none", or "full"). */
+bool config_parse_log_mode(const char *val, log_mode_t *out_mode);
+
+/* Returns the canonical string name for mode. */
+const char *config_log_mode_name(log_mode_t mode);
+
 #endif /* BZOT_CONFIG_H */

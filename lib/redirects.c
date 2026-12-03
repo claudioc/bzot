@@ -24,17 +24,15 @@
 #endif
 
 #include "redirects.h"
+#include "fs.h"
+#include "http.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 typedef struct {
   char *source; /* Exact path or prefix ending with '/' when is_splat is true */
@@ -76,14 +74,6 @@ static bool is_splat_safe(unsigned char c) {
     return true;
   }
   return strchr("-._~/", c) != NULL && c != '\0';
-}
-
-/* Safe characters allowed unencoded when forwarding raw query strings (matches lib/http.c). */
-static bool is_query_safe(unsigned char c) {
-  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-    return true;
-  }
-  return strchr("-._~!$&'()*+,;=:@/?%", c) != NULL && c != '\0';
 }
 
 /* Checks whether dest begins with http:// or https:// followed by a non-empty host char. */
@@ -264,6 +254,7 @@ static bool parse_rule_line(redirect_table_t *tbl,
   rule.status = status;
   rule.is_splat = is_splat;
 
+  const char *final_dest = "";
   if (status == 410) {
     /*
      * 410 Gone intentionally requires '-' as the destination placeholder for
@@ -284,140 +275,125 @@ static bool parse_rule_line(redirect_table_t *tbl,
       return false;
     }
     rule.drop_query = true;
-    rule.source = malloc(match_src_len + 1);
-    rule.dest = strdup("");
-    if (rule.source == NULL || rule.dest == NULL) {
-      free(rule.source);
-      free(rule.dest);
-      return false;
-    }
-    memcpy(rule.source, src, match_src_len);
-    rule.source[match_src_len] = '\0';
-    rule.source_len = match_src_len;
-    rule.dest_len = 0;
-
-    if (!redirect_table_push(tbl, &rule)) {
-      free(rule.source);
-      free(rule.dest);
-      return false;
-    }
-    tbl->stats.total_rules++;
-    tbl->stats.gone_rules++;
-    if (is_splat) {
-      tbl->stats.splat_rules++;
-    } else {
-      tbl->stats.exact_rules++;
-    }
-    return true;
-  }
-
-  /* 301, 302, 307, 308 destination and query-mode validation */
-  if (dest[0] == '\0' || strcmp(dest, "-") == 0 || has_ctl_char(dest)) {
-    fprintf(stderr, "Error: %s:%zu: invalid redirect destination '%s'\n", source_name, line_no, dest);
-    return false;
-  }
-
-  bool is_root_rel = false;
-  if (dest[0] == '/') {
-    if (dest[1] == '/') {
+  } else {
+    /* 301, 302, 307, 308 destination and query-mode validation */
+    if (dest[0] == '\0' || strcmp(dest, "-") == 0 || has_ctl_char(dest)) {
       fprintf(stderr,
-              "Error: %s:%zu: protocol-relative destination '%s' is forbidden\n",
+              "Error: %s:%zu: invalid redirect destination '%s'\n",
               source_name,
               line_no,
               dest);
       return false;
     }
-    is_root_rel = true;
-  } else if (!is_valid_http_url(dest)) {
-    fprintf(stderr,
-            "Error: %s:%zu: destination '%s' must start with '/', 'http://', or 'https://'\n",
-            source_name,
-            line_no,
-            dest);
-    return false;
-  }
 
-  bool has_splat = false;
-  size_t splat_offset = 0;
-  const char *sp = strstr(dest, ":splat");
-  if (sp != NULL) {
-    if (!is_splat) {
+    bool is_root_rel = false;
+    if (dest[0] == '/') {
+      if (dest[1] == '/') {
+        fprintf(stderr,
+                "Error: %s:%zu: protocol-relative destination '%s' is forbidden\n",
+                source_name,
+                line_no,
+                dest);
+        return false;
+      }
+      is_root_rel = true;
+    } else if (!is_valid_http_url(dest)) {
       fprintf(stderr,
-              "Error: %s:%zu: ':splat' in destination requires source ending with '/*'\n",
-              source_name,
-              line_no);
-      return false;
-    }
-    if (strstr(sp + 6, ":splat") != NULL) {
-      fprintf(stderr,
-              "Error: %s:%zu: destination may contain at most one ':splat'\n",
-              source_name,
-              line_no);
-      return false;
-    }
-    has_splat = true;
-    splat_offset = (size_t)(sp - dest);
-  }
-
-  bool drop_query = false;
-  if (ntok == 4) {
-    if (strcmp(tok[3], "preserve") == 0) {
-      drop_query = false;
-    } else if (strcmp(tok[3], "drop") == 0) {
-      drop_query = true;
-    } else {
-      fprintf(stderr,
-              "Error: %s:%zu: invalid query mode '%s' (expected 'preserve' or 'drop')\n",
+              "Error: %s:%zu: destination '%s' must start with '/', 'http://', or 'https://'\n",
               source_name,
               line_no,
-              tok[3]);
-      return false;
-    }
-  }
-
-  /*
-   * Reject destinations containing '?' unless the 4th field explicitly sets
-   * 'drop': forwarding an incoming request's query string onto a target URL
-   * that already carries its own query string is ambiguous and unexpected.
-   */
-  const char *qmark = strchr(dest, '?');
-  const char *hash = strchr(dest, '#');
-  if (qmark != NULL && (hash == NULL || qmark < hash) && !drop_query) {
-    fprintf(stderr,
-            "Error: %s:%zu: destination '%s' contains '?' and requires explicit 'drop' 4th field\n",
-            source_name,
-            line_no,
-            dest);
-    return false;
-  }
-
-  // Reject direct self-loops (/a -> /a, /p/* -> /p/, /p/* -> /p/:splat)
-  if (!is_splat && strcmp(src, dest) == 0) {
-    fprintf(stderr,
-            "Error: %s:%zu: direct self-redirect loop on '%s'\n",
-            source_name,
-            line_no,
-            src);
-    return false;
-  }
-  if (is_splat && is_root_rel) {
-    bool same_prefix =
-        (strlen(dest) == match_src_len && memcmp(dest, src, match_src_len) == 0);
-    bool same_splat = (has_splat && splat_offset == match_src_len &&
-                       memcmp(dest, src, match_src_len) == 0 && dest[splat_offset + 6] == '\0');
-    if (same_prefix || same_splat) {
-      fprintf(stderr,
-              "Error: %s:%zu: direct splat self-redirect loop '%s -> %s'\n",
-              source_name,
-              line_no,
-              src,
               dest);
       return false;
     }
+
+    bool has_splat = false;
+    size_t splat_offset = 0;
+    const char *sp = strstr(dest, ":splat");
+    if (sp != NULL) {
+      if (!is_splat) {
+        fprintf(stderr,
+                "Error: %s:%zu: ':splat' in destination requires source ending with '/*'\n",
+                source_name,
+                line_no);
+        return false;
+      }
+      if (strstr(sp + 6, ":splat") != NULL) {
+        fprintf(stderr,
+                "Error: %s:%zu: destination may contain at most one ':splat'\n",
+                source_name,
+                line_no);
+        return false;
+      }
+      has_splat = true;
+      splat_offset = (size_t)(sp - dest);
+    }
+
+    bool drop_query = false;
+    if (ntok == 4) {
+      if (strcmp(tok[3], "preserve") == 0) {
+        drop_query = false;
+      } else if (strcmp(tok[3], "drop") == 0) {
+        drop_query = true;
+      } else {
+        fprintf(stderr,
+                "Error: %s:%zu: invalid query mode '%s' (expected 'preserve' or 'drop')\n",
+                source_name,
+                line_no,
+                tok[3]);
+        return false;
+      }
+    }
+
+    /*
+     * Reject destinations containing '?' unless the 4th field explicitly sets
+     * 'drop': forwarding an incoming request's query string onto a target URL
+     * that already carries its own query string is ambiguous and unexpected.
+     */
+    const char *qmark = strchr(dest, '?');
+    const char *hash = strchr(dest, '#');
+    if (qmark != NULL && (hash == NULL || qmark < hash) && !drop_query) {
+      fprintf(stderr,
+              "Error: %s:%zu: destination '%s' contains '?' and requires explicit 'drop' 4th field\n",
+              source_name,
+              line_no,
+              dest);
+      return false;
+    }
+
+    // Reject direct self-loops (/a -> /a, /p/* -> /p/, /p/* -> /p/:splat)
+    if (!is_splat && strcmp(src, dest) == 0) {
+      fprintf(stderr,
+              "Error: %s:%zu: direct self-redirect loop on '%s'\n",
+              source_name,
+              line_no,
+              src);
+      return false;
+    }
+    if (is_splat && is_root_rel) {
+      bool same_prefix =
+          (strlen(dest) == match_src_len && memcmp(dest, src, match_src_len) == 0);
+      bool same_splat = (has_splat && splat_offset == match_src_len &&
+                         memcmp(dest, src, match_src_len) == 0 && dest[splat_offset + 6] == '\0');
+      if (same_prefix || same_splat) {
+        fprintf(stderr,
+                "Error: %s:%zu: direct splat self-redirect loop '%s -> %s'\n",
+                source_name,
+                line_no,
+                src,
+                dest);
+        return false;
+      }
+    }
+
+    final_dest = dest;
+    rule.splat_offset = splat_offset;
+    rule.has_splat = has_splat;
+    rule.is_root_relative = is_root_rel;
+    rule.drop_query = drop_query;
   }
 
   rule.source = malloc(match_src_len + 1);
-  rule.dest = strdup(dest);
+  rule.dest = strdup(final_dest);
   if (rule.source == NULL || rule.dest == NULL) {
     free(rule.source);
     free(rule.dest);
@@ -426,11 +402,7 @@ static bool parse_rule_line(redirect_table_t *tbl,
   memcpy(rule.source, src, match_src_len);
   rule.source[match_src_len] = '\0';
   rule.source_len = match_src_len;
-  rule.dest_len = strlen(dest);
-  rule.splat_offset = splat_offset;
-  rule.has_splat = has_splat;
-  rule.is_root_relative = is_root_rel;
-  rule.drop_query = drop_query;
+  rule.dest_len = strlen(final_dest);
 
   if (!redirect_table_push(tbl, &rule)) {
     free(rule.source);
@@ -439,6 +411,9 @@ static bool parse_rule_line(redirect_table_t *tbl,
   }
 
   tbl->stats.total_rules++;
+  if (status == 410) {
+    tbl->stats.gone_rules++;
+  }
   if (is_splat) {
     tbl->stats.splat_rules++;
   } else {
@@ -493,62 +468,11 @@ redirect_table_t *redirects_parse(const char *buf, size_t len, const char *sourc
 }
 
 redirect_table_t *redirects_load(const char *file_path) {
-  if (file_path == NULL || file_path[0] == '\0') {
-    return NULL;
-  }
-
-  int fd = open(file_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) {
-    fprintf(stderr, "Failed to open redirects file '%s': %s\n", file_path, strerror(errno));
-    return NULL;
-  }
-
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    fprintf(stderr, "Failed to stat redirects file '%s': %s\n", file_path, strerror(errno));
-    close(fd);
-    return NULL;
-  }
-  if (!S_ISREG(st.st_mode)) {
-    fprintf(stderr, "Redirects path '%s' is not a regular file\n", file_path);
-    close(fd);
-    return NULL;
-  }
-  if (st.st_size < 0 || (size_t)st.st_size > REDIRECTS_MAX_FILE_BYTES) {
-    fprintf(stderr,
-            "Redirects file '%s' exceeds maximum size (%d bytes)\n",
-            file_path,
-            REDIRECTS_MAX_FILE_BYTES);
-    close(fd);
-    return NULL;
-  }
-
-  size_t size = (size_t)st.st_size;
-  char *buf = malloc(size + 1);
-  if (buf == NULL) {
-    close(fd);
-    return NULL;
-  }
-
   size_t total = 0;
-  while (total < size) {
-    ssize_t n = read(fd, buf + total, size - total);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      fprintf(stderr, "Failed to read redirects file '%s': %s\n", file_path, strerror(errno));
-      free(buf);
-      close(fd);
-      return NULL;
-    }
-    if (n == 0) {
-      break;
-    }
-    total += (size_t)n;
+  char *buf = fs_read_file(file_path, REDIRECTS_MAX_FILE_BYTES, true, "redirects file", &total);
+  if (buf == NULL) {
+    return NULL;
   }
-  close(fd);
-  buf[total] = '\0';
 
   redirect_table_t *tbl = redirects_parse(buf, total, file_path);
   free(buf);
@@ -595,27 +519,6 @@ static bool loc_append_raw(char *dst, size_t cap, size_t *pos, const char *s, si
   return true;
 }
 
-/* Appends byte b into dst, percent-encoding whenever safe is false. */
-static bool loc_append_encoded(char *dst, size_t cap, size_t *pos, unsigned char b, bool safe) {
-  static const char hex[] = "0123456789ABCDEF";
-  if (safe) {
-    if (*pos + 1 >= cap) {
-      return false;
-    }
-    dst[(*pos)++] = (char)b;
-    dst[*pos] = '\0';
-    return true;
-  }
-  if (*pos + 3 >= cap) {
-    return false;
-  }
-  dst[(*pos)++] = '%';
-  dst[(*pos)++] = hex[b >> 4];
-  dst[(*pos)++] = hex[b & 0x0F];
-  dst[*pos] = '\0';
-  return true;
-}
-
 /* Builds the Location header value for a matched 3xx rule into out[0..cap). */
 static bool build_rule_location(const redirect_rule_t *rule,
                                 const char *req_path,
@@ -634,7 +537,7 @@ static bool build_rule_location(const redirect_rule_t *rule,
       return false;
     }
     for (const unsigned char *p = (const unsigned char *)splat; *p != '\0'; p++) {
-      if (!loc_append_encoded(out, cap, &pos, *p, is_splat_safe(*p))) {
+      if (!http_append_encoded(out, cap, &pos, *p, is_splat_safe(*p))) {
         return false;
       }
     }
@@ -663,7 +566,8 @@ static bool build_rule_location(const redirect_rule_t *rule,
     size_t qpos = 0;
     qbuf[qpos++] = '?';
     for (const unsigned char *q = (const unsigned char *)req_query; *q != '\0'; q++) {
-      if (!loc_append_encoded(qbuf, sizeof(qbuf), &qpos, *q, is_query_safe(*q))) {
+      bool safe = http_is_path_safe(*q) || *q == '?' || *q == '%';
+      if (!http_append_encoded(qbuf, sizeof(qbuf), &qpos, *q, safe)) {
         return false;
       }
     }

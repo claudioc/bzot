@@ -204,31 +204,14 @@ static const char *docroot_relative(const char *docroot_real, const char *resolv
   return resolved + root_len;
 }
 
-/* Streams an open file descriptor to conn in fixed-size chunks. */
-static void stream_fd(net_conn_t *conn, int fd) {
+/* Streams up to remaining bytes from fd to conn (or until EOF if remaining < 0). */
+static void stream_fd(net_conn_t *conn, int fd, int64_t remaining) {
   unsigned char chunk[FILE_CHUNK_SIZE];
-  for (;;) {
-    ssize_t n = read(fd, chunk, sizeof(chunk));
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
+  while (remaining != 0) {
+    size_t want = sizeof(chunk);
+    if (remaining > 0 && remaining < (int64_t)want) {
+      want = (size_t)remaining;
     }
-    if (n == 0) {
-      break;
-    }
-    if (net_conn_write_all(conn, chunk, (size_t)n) < 0) {
-      break;
-    }
-  }
-}
-
-/* Streams up to remaining bytes from fd to conn in fixed-size chunks. */
-static void stream_fd_range(net_conn_t *conn, int fd, int64_t remaining) {
-  unsigned char chunk[FILE_CHUNK_SIZE];
-  while (remaining > 0) {
-    size_t want = (remaining < (int64_t)sizeof(chunk)) ? (size_t)remaining : sizeof(chunk);
     ssize_t n = read(fd, chunk, want);
     if (n < 0) {
       if (errno == EINTR) {
@@ -242,8 +225,45 @@ static void stream_fd_range(net_conn_t *conn, int fd, int64_t remaining) {
     if (net_conn_write_all(conn, chunk, (size_t)n) < 0) {
       break;
     }
-    remaining -= (int64_t)n;
+    if (remaining > 0) {
+      remaining -= (int64_t)n;
+    }
   }
+}
+
+/* Trims optional HTTP whitespace (' ' and '\t') from both ends of [*start, *end). */
+static void trim_ows(const char **start, const char **end) {
+  const char *s = *start;
+  const char *e = *end;
+  while (s < e && (*s == ' ' || *s == '\t')) {
+    s++;
+  }
+  while (e > s && (e[-1] == ' ' || e[-1] == '\t')) {
+    e--;
+  }
+  *start = s;
+  *end = e;
+}
+
+/*
+ * Decodes one %XX escape starting at s[0] == '%' with rem bytes available.
+ * Rejects truncated escapes, non-hex digits, and NUL (%00).
+ */
+static bool decode_percent_byte(const char *s, size_t rem, unsigned char *out) {
+  if (rem < 3 || s[0] != '%') {
+    return false;
+  }
+  int hi = hex_value(s[1]);
+  int lo = hex_value(s[2]);
+  if (hi < 0 || lo < 0) {
+    return false;
+  }
+  unsigned char ch = (unsigned char)((hi << 4) | lo);
+  if (ch == '\0') {
+    return false;
+  }
+  *out = ch;
+  return true;
 }
 
 /* Appends a comma-separated header value into dst if capacity permits. */
@@ -276,13 +296,8 @@ int http_url_decode(const char *src, char *dst, size_t dst_size) {
   for (size_t i = 0; src[i] != '\0'; i++) {
     unsigned char ch;
     if (src[i] == '%') {
-      int hi = hex_value(src[i + 1]);
-      int lo = (hi >= 0) ? hex_value(src[i + 2]) : -1;
-      if (hi < 0 || lo < 0) {
-        return -1;
-      }
-      ch = (unsigned char)((hi << 4) | lo);
-      if (ch == '\0') {
+      if (src[i + 1] == '\0' || src[i + 2] == '\0' ||
+          !decode_percent_byte(src + i, 3, &ch)) {
         return -1;
       }
       i += 2;
@@ -297,6 +312,60 @@ int http_url_decode(const char *src, char *dst, size_t dst_size) {
   }
 
   dst[out] = '\0';
+  return 0;
+}
+
+int http_split_target(const char *target,
+                      size_t target_len,
+                      char *out_path,
+                      size_t path_size,
+                      char *out_query,
+                      size_t query_size) {
+  if (out_path == NULL || path_size == 0 || out_query == NULL || query_size == 0) {
+    return -1;
+  }
+  out_path[0] = '\0';
+  out_query[0] = '\0';
+  if (target == NULL || target_len == 0) {
+    return -1;
+  }
+
+  size_t copy_len = 0;
+  while (copy_len < target_len && target[copy_len] != '?' && target[copy_len] != '#') {
+    copy_len++;
+  }
+  if (copy_len == 0 || copy_len >= HTTP_MAX_PATH) {
+    return -1;
+  }
+
+  char raw_path[HTTP_MAX_PATH];
+  memcpy(raw_path, target, copy_len);
+  raw_path[copy_len] = '\0';
+
+  /* Keep the raw query (up to any fragment) so redirects can preserve it */
+  if (copy_len < target_len && target[copy_len] == '?') {
+    size_t q = copy_len + 1;
+    size_t qlen = 0;
+    while (q < target_len && target[q] != '#') {
+      unsigned char c = (unsigned char)target[q];
+      if (c <= 0x20 || c == 0x7F || qlen + 1 >= query_size) {
+        return -1;
+      }
+      out_query[qlen++] = (char)c;
+      q++;
+    }
+    out_query[qlen] = '\0';
+  }
+
+  if (http_url_decode(raw_path, out_path, path_size) != 0) {
+    return -1;
+  }
+  for (size_t i = 0; out_path[i] != '\0'; i++) {
+    unsigned char c = (unsigned char)out_path[i];
+    if (c < 0x20 || c == 0x7F) {
+      return -1;
+    }
+  }
   return 0;
 }
 
@@ -392,46 +461,34 @@ int http_parse_request(const char *raw, http_request_t *req) {
     }
   }
 
-  char raw_target[HTTP_MAX_PATH];
-  size_t copy_len = 0;
   if (implicit_root) {
-    raw_target[0] = '/';
-    raw_target[1] = '\0';
-  } else {
-    while (copy_len < path_rem && path_start[copy_len] != '?' && path_start[copy_len] != '#') {
-      raw_target[copy_len] = path_start[copy_len];
-      copy_len++;
+    /* Prefix '/' before query/fragment (e.g. "GET http://example.com?a=1 HTTP/1.1"). */
+    char synthetic[HTTP_MAX_PATH + 1];
+    if (path_rem >= HTTP_MAX_PATH) {
+      return 400;
     }
-    raw_target[copy_len] = '\0';
-  }
-
-  /* Keep the raw query (up to any fragment) so redirects can preserve it */
-  if (copy_len < path_rem && path_start[copy_len] == '?') {
-    size_t q = copy_len + 1;
-    size_t qlen = 0;
-    while (q < path_rem && path_start[q] != '#') {
-      unsigned char c = (unsigned char)path_start[q];
-      if (c <= 0x20 || c == 0x7F) {
-        return 400;
-      }
-      req->query[qlen++] = (char)c;
-      q++;
+    synthetic[0] = '/';
+    if (path_rem > 0) {
+      memcpy(synthetic + 1, path_start, path_rem);
     }
-    req->query[qlen] = '\0';
-  }
-
-  if (http_url_decode(raw_target, req->path, sizeof(req->path)) != 0) {
+    if (http_split_target(synthetic,
+                          path_rem + 1,
+                          req->path,
+                          sizeof(req->path),
+                          req->query,
+                          sizeof(req->query)) != 0) {
+      return 400;
+    }
+  } else if (http_split_target(path_start,
+                               path_rem,
+                               req->path,
+                               sizeof(req->path),
+                               req->query,
+                               sizeof(req->query)) != 0) {
     return 400;
   }
 
-  for (size_t i = 0; req->path[i] != '\0'; i++) {
-    unsigned char c = (unsigned char)req->path[i];
-    if (c < 0x20 || c == 0x7F) {
-      return 400;
-    }
-  }
-
-  /* Scan headers for Host, Authorization, and If-Modified-Since */
+  /* Scan headers for Host, Authorization, and caching/range headers */
   bool seen_host = false;
   bool seen_auth = false;
   const char *p = line_end + 2;
@@ -450,13 +507,8 @@ int http_parse_request(const char *raw, http_request_t *req) {
       }
       seen_host = true;
       const char *val = p + host_plen;
-      while (val < next && (*val == ' ' || *val == '\t')) {
-        val++;
-      }
       const char *vend = next;
-      while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
-        vend--;
-      }
+      trim_ows(&val, &vend);
       size_t vlen = (size_t)(vend - val);
       if (vlen == 0 || vlen >= sizeof(req->host)) {
         return 400;
@@ -481,13 +533,8 @@ int http_parse_request(const char *raw, http_request_t *req) {
       }
       seen_auth = true;
       const char *val = p + auth_plen;
-      while (val < next && (*val == ' ' || *val == '\t')) {
-        val++;
-      }
       const char *vend = next;
-      while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
-        vend--;
-      }
+      trim_ows(&val, &vend);
       size_t vlen = (size_t)(vend - val);
       if (vlen >= sizeof(req->authorization)) {
         return 400;
@@ -504,26 +551,6 @@ int http_parse_request(const char *raw, http_request_t *req) {
       continue;
     }
 
-    const char *ims_prefix = "If-Modified-Since:";
-    size_t ims_plen = strlen(ims_prefix);
-    if (hlen > ims_plen && strncasecmp(p, ims_prefix, ims_plen) == 0) {
-      const char *val = p + ims_plen;
-      while (val < next && (*val == ' ' || *val == '\t')) {
-        val++;
-      }
-      const char *vend = next;
-      while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
-        vend--;
-      }
-      size_t vlen = (size_t)(vend - val);
-      if (vlen > 0 && vlen < sizeof(req->if_modified_since)) {
-        memcpy(req->if_modified_since, val, vlen);
-        req->if_modified_since[vlen] = '\0';
-      }
-      p = next + 2;
-      continue;
-    }
-
     static const struct {
       const char *name;
       size_t name_len;
@@ -531,6 +558,7 @@ int http_parse_request(const char *raw, http_request_t *req) {
       size_t offset;
       size_t cap;
     } extra_hdrs[] = {
+        {"If-Modified-Since:", 18, false, offsetof(http_request_t, if_modified_since), HTTP_MAX_DATE},
         {"If-None-Match:", 14, true, offsetof(http_request_t, if_none_match), HTTP_MAX_IF_NONE_MATCH},
         {"Accept-Encoding:", 16, true, offsetof(http_request_t, accept_encoding), HTTP_MAX_ACCEPT_ENCODING},
         {"Range:", 6, false, offsetof(http_request_t, range), HTTP_MAX_RANGE},
@@ -540,13 +568,8 @@ int http_parse_request(const char *raw, http_request_t *req) {
       if (hlen >= extra_hdrs[i].name_len &&
           strncasecmp(p, extra_hdrs[i].name, extra_hdrs[i].name_len) == 0) {
         const char *val = p + extra_hdrs[i].name_len;
-        while (val < next && (*val == ' ' || *val == '\t')) {
-          val++;
-        }
         const char *vend = next;
-        while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
-          vend--;
-        }
+        trim_ows(&val, &vend);
         size_t vlen = (size_t)(vend - val);
         char *dst = (char *)req + extra_hdrs[i].offset;
         if (extra_hdrs[i].merge_csv) {
@@ -775,13 +798,8 @@ static int parse_ae_qvalue(const char *params, const char *item_end) {
       }
       if (eq < seg_end && *eq == '=') {
         const char *val = eq + 1;
-        while (val < seg_end && (*val == ' ' || *val == '\t')) {
-          val++;
-        }
         const char *vend = seg_end;
-        while (vend > val && (vend[-1] == ' ' || vend[-1] == '\t')) {
-          vend--;
-        }
+        trim_ows(&val, &vend);
         size_t vlen = (size_t)(vend - val);
         if (vlen == 0) {
           return -1;
@@ -855,20 +873,19 @@ unsigned int http_parse_accept_encoding(const char *header) {
     while (semi < item_end && *semi != ';') {
       semi++;
     }
+    const char *tok_start = p;
     const char *tok_end = semi;
-    while (tok_end > p && (tok_end[-1] == ' ' || tok_end[-1] == '\t')) {
-      tok_end--;
-    }
-    size_t tok_len = (size_t)(tok_end - p);
+    trim_ows(&tok_start, &tok_end);
+    size_t tok_len = (size_t)(tok_end - tok_start);
 
     int qstate = parse_ae_qvalue(semi, item_end);
-    if (tok_len == 2 && strncasecmp(p, "br", 2) == 0) {
+    if (tok_len == 2 && strncasecmp(tok_start, "br", 2) == 0) {
       if (qstate > 0) {
         br_pos = true;
       } else {
         br_zero = true;
       }
-    } else if (tok_len == 4 && strncasecmp(p, "gzip", 4) == 0) {
+    } else if (tok_len == 4 && strncasecmp(tok_start, "gzip", 4) == 0) {
       if (qstate > 0) {
         gz_pos = true;
       } else {
@@ -921,13 +938,8 @@ http_range_result_t http_parse_range(const char *header,
   }
 
   const char *spec = header + 6;
-  while (*spec == ' ' || *spec == '\t') {
-    spec++;
-  }
   const char *spec_end = spec + strlen(spec);
-  while (spec_end > spec && (spec_end[-1] == ' ' || spec_end[-1] == '\t')) {
-    spec_end--;
-  }
+  trim_ows(&spec, &spec_end);
   if (spec >= spec_end) {
     return HTTP_RANGE_NONE;
   }
@@ -990,6 +1002,43 @@ http_range_result_t http_parse_range(const char *header,
   *out_start = start;
   *out_end = (end >= file_size) ? (file_size - 1) : end;
   return HTTP_RANGE_OK;
+}
+
+/*
+ * Resolves candidate via realpath(), enforces docroot confinement and hidden-path
+ * hiding, verifies it is a regular file (and readable when check_access is true),
+ * and copies the resolved path into out_path (if non-NULL). Returns 200 on
+ * success or 400/403/404.
+ */
+static int resolve_confined_regfile(const char *docroot_real,
+                                    const char *candidate,
+                                    bool check_access,
+                                    char *out_path,
+                                    size_t out_size) {
+  char resolved[PATH_MAX];
+  if (realpath(candidate, resolved) == NULL) {
+    return (errno == EACCES) ? 403 : 404;
+  }
+  if (!is_within_docroot(docroot_real, resolved)) {
+    return 403;
+  }
+  if (has_hidden_segment(docroot_relative(docroot_real, resolved))) {
+    return 404;
+  }
+  struct stat st;
+  if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return 403;
+  }
+  if (check_access && access(resolved, R_OK) != 0) {
+    return 403;
+  }
+  if (out_path != NULL) {
+    if (strlen(resolved) + 1 > out_size) {
+      return 400;
+    }
+    strcpy(out_path, resolved);
+  }
+  return 200;
 }
 
 int http_resolve_path(const char *docroot_real,
@@ -1055,28 +1104,7 @@ int http_resolve_path(const char *docroot_real,
     if (idx_n < 0 || (size_t)idx_n >= sizeof(index_candidate)) {
       return 400;
     }
-
-    char index_resolved[PATH_MAX];
-    if (realpath(index_candidate, index_resolved) == NULL) {
-      return (errno == EACCES) ? 403 : 404;
-    }
-    if (!is_within_docroot(docroot_real, index_resolved)) {
-      return 403;
-    }
-    if (has_hidden_segment(docroot_relative(docroot_real, index_resolved))) {
-      return 404;
-    }
-    if (stat(index_resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
-      return 403;
-    }
-    if (access(index_resolved, R_OK) != 0) {
-      return 403;
-    }
-    if (strlen(index_resolved) + 1 > out_size) {
-      return 400;
-    }
-    strcpy(out_path, index_resolved);
-    return 200;
+    return resolve_confined_regfile(docroot_real, index_candidate, true, out_path, out_size);
   }
 
   if (!S_ISREG(st.st_mode)) {
@@ -1116,6 +1144,33 @@ static void format_date_header(char *buf, size_t buf_size) {
 }
 
 /*
+ * Formats the standard HTTP/1.1 status line, Date, optional Server header, and
+ * SECURITY_HEADERS into buf. Returns bytes written, or -1 on truncation.
+ */
+static int format_response_preamble(char *buf,
+                                    size_t buf_size,
+                                    int status,
+                                    const char *server_header) {
+  char date_line[HTTP_MAX_DATE + 16];
+  format_date_header(date_line, sizeof(date_line));
+  char srv_line[160];
+  format_server_header(server_header, srv_line, sizeof(srv_line));
+
+  int n = snprintf(buf,
+                   buf_size,
+                   "HTTP/1.1 %d %s\r\n"
+                   "%s%s" SECURITY_HEADERS,
+                   status,
+                   status_reason(status),
+                   date_line,
+                   srv_line);
+  if (n < 0 || (size_t)n >= buf_size) {
+    return -1;
+  }
+  return n;
+}
+
+/*
  * Sends an HTTP error or 410 Gone response. Serves custom <docroot>/404.html
  * (for 404) or <docroot>/410.html (for 410) when available, otherwise falls
  * back to plain text. Emits Cache-Control: private, no-store when is_private
@@ -1128,10 +1183,6 @@ static void send_error_response(net_conn_t *conn,
                                 const char *server_header,
                                 bool is_private) {
   const char *reason = status_reason(status);
-  char date_line[HTTP_MAX_DATE + 16];
-  format_date_header(date_line, sizeof(date_line));
-  char srv_line[160];
-  format_server_header(server_header, srv_line, sizeof(srv_line));
   const char *cache_line = is_private ? "Cache-Control: private, no-store\r\n" : "";
 
   /* Serve custom <docroot>/404.html or <docroot>/410.html when available */
@@ -1141,34 +1192,27 @@ static void send_error_response(net_conn_t *conn,
     char resolved[PATH_MAX];
     int n = snprintf(candidate, sizeof(candidate), "%s/%s", docroot_real, custom_page);
     if (n > 0 && (size_t)n < sizeof(candidate) &&
-        realpath(candidate, resolved) != NULL &&
-        is_within_docroot(docroot_real, resolved) &&
-        !has_hidden_segment(docroot_relative(docroot_real, resolved))) {
+        resolve_confined_regfile(docroot_real, candidate, false, resolved, sizeof(resolved)) == 200) {
       int fd = open(resolved, O_RDONLY | O_NOFOLLOW);
       if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
           char header[1024];
-          int hlen = snprintf(
-              header,
-              sizeof(header),
-              "HTTP/1.1 %d %s\r\n"
-              "%s%s" SECURITY_HEADERS
-              "%s"
-              "Content-Type: text/html; charset=utf-8\r\n"
-              "Content-Length: %lld\r\n"
-              "Connection: close\r\n"
-              "\r\n",
-              status,
-              reason,
-              date_line,
-              srv_line,
-              cache_line,
-              (long long)st.st_size);
-          if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-            net_conn_write_all(conn, header, (size_t)hlen);
+          int plen = format_response_preamble(header, sizeof(header), status, server_header);
+          int rlen = (plen > 0) ? snprintf(header + plen,
+                                           sizeof(header) - (size_t)plen,
+                                           "%s"
+                                           "Content-Type: text/html; charset=utf-8\r\n"
+                                           "Content-Length: %lld\r\n"
+                                           "Connection: close\r\n"
+                                           "\r\n",
+                                           cache_line,
+                                           (long long)st.st_size)
+                                : -1;
+          if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+            net_conn_write_all(conn, header, (size_t)(plen + rlen));
             if (!is_head) {
-              stream_fd(conn, fd);
+              stream_fd(conn, fd, -1);
             }
           }
           close(fd);
@@ -1185,45 +1229,22 @@ static void send_error_response(net_conn_t *conn,
     blen = 0;
   }
 
+  const char *extra_line = (status == 405) ? "Allow: GET, HEAD\r\n" : cache_line;
   char header[1024];
-  int hlen;
-  if (status == 405) {
-    hlen = snprintf(
-        header,
-        sizeof(header),
-        "HTTP/1.1 %d %s\r\n"
-        "%s%s" SECURITY_HEADERS
-        "Allow: GET, HEAD\r\n"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        status,
-        reason,
-        date_line,
-        srv_line,
-        blen);
-  } else {
-    hlen = snprintf(
-        header,
-        sizeof(header),
-        "HTTP/1.1 %d %s\r\n"
-        "%s%s" SECURITY_HEADERS
-        "%s"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        status,
-        reason,
-        date_line,
-        srv_line,
-        cache_line,
-        blen);
-  }
+  int plen = format_response_preamble(header, sizeof(header), status, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "%s"
+                                   "Content-Type: text/plain; charset=utf-8\r\n"
+                                   "Content-Length: %d\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   extra_line,
+                                   blen)
+                        : -1;
 
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    net_conn_write_all(conn, header, (size_t)hlen);
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    net_conn_write_all(conn, header, (size_t)(plen + rlen));
     if (!is_head && blen > 0) {
       net_conn_write_all(conn, body, (size_t)blen);
     }
@@ -1250,56 +1271,50 @@ void http_send_unauthorized(net_conn_t *conn,
                             const char *realm,
                             bool is_head,
                             const char *server_header) {
-  char date_line[HTTP_MAX_DATE + 16];
-  format_date_header(date_line, sizeof(date_line));
-  char srv_line[160];
-  format_server_header(server_header, srv_line, sizeof(srv_line));
-
   const char *safe_realm = (realm != NULL && realm[0] != '\0') ? realm : "Restricted";
   const char *body = "401 Unauthorized\n";
   size_t blen = strlen(body);
 
   char header[1024];
-  int hlen = snprintf(
-      header,
-      sizeof(header),
-      "HTTP/1.1 401 Unauthorized\r\n"
-      "%s%s" SECURITY_HEADERS
-      "WWW-Authenticate: Basic realm=\"%s\", charset=\"UTF-8\"\r\n"
-      "Cache-Control: private, no-store\r\n"
-      "Content-Type: text/plain; charset=utf-8\r\n"
-      "Content-Length: %zu\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      date_line,
-      srv_line,
-      safe_realm,
-      blen);
+  int plen = format_response_preamble(header, sizeof(header), 401, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "WWW-Authenticate: Basic realm=\"%s\", charset=\"UTF-8\"\r\n"
+                                   "Cache-Control: private, no-store\r\n"
+                                   "Content-Type: text/plain; charset=utf-8\r\n"
+                                   "Content-Length: %zu\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   safe_realm,
+                                   blen)
+                        : -1;
 
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    net_conn_write_all(conn, header, (size_t)hlen);
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    net_conn_write_all(conn, header, (size_t)(plen + rlen));
     if (!is_head) {
       net_conn_write_all(conn, body, blen);
     }
   }
 }
 
-/* Path characters that may appear literally in a URL path (RFC 3986 pchar + '/'). */
-static bool is_path_safe(unsigned char c) {
+bool http_is_path_safe(unsigned char c) {
   if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
     return true;
   }
   return strchr("-._~!$&'()*+,;=:@/", c) != NULL && c != '\0';
 }
 
-/* Appends c to out (percent-encoding unless keep is true). Returns false on overflow. */
-static bool append_encoded(char *out, size_t out_size, size_t *pos, unsigned char c, bool keep) {
+bool http_append_encoded(char *out, size_t out_size, size_t *pos, unsigned char c, bool keep) {
   static const char hex[] = "0123456789ABCDEF";
+  if (out == NULL || pos == NULL || out_size == 0) {
+    return false;
+  }
   if (keep) {
     if (*pos + 1 >= out_size) {
       return false;
     }
     out[(*pos)++] = (char)c;
+    out[*pos] = '\0';
     return true;
   }
   if (*pos + 3 >= out_size) {
@@ -1308,6 +1323,7 @@ static bool append_encoded(char *out, size_t out_size, size_t *pos, unsigned cha
   out[(*pos)++] = '%';
   out[(*pos)++] = hex[c >> 4];
   out[(*pos)++] = hex[c & 0x0F];
+  out[*pos] = '\0';
   return true;
 }
 
@@ -1322,36 +1338,35 @@ int http_build_location(const char *path, const char *query, char *out, size_t o
   while (*path == '/') {
     path++;
   }
-  if (!append_encoded(out, out_size, &pos, '/', true)) {
+  if (!http_append_encoded(out, out_size, &pos, '/', true)) {
     return -1;
   }
 
   /* Re-encode the decoded path ('%', '\\', spaces, non-ASCII, ... become %XX) */
   for (const unsigned char *p = (const unsigned char *)path; *p != '\0'; p++) {
-    if (!append_encoded(out, out_size, &pos, *p, is_path_safe(*p))) {
+    if (!http_append_encoded(out, out_size, &pos, *p, http_is_path_safe(*p))) {
       return -1;
     }
   }
   if (pos == 0 || out[pos - 1] != '/') {
-    if (!append_encoded(out, out_size, &pos, '/', true)) {
+    if (!http_append_encoded(out, out_size, &pos, '/', true)) {
       return -1;
     }
   }
 
   /* Query is still raw/percent-encoded: keep '%' and '?', escape anything else unsafe */
   if (query != NULL && query[0] != '\0') {
-    if (!append_encoded(out, out_size, &pos, '?', true)) {
+    if (!http_append_encoded(out, out_size, &pos, '?', true)) {
       return -1;
     }
     for (const unsigned char *q = (const unsigned char *)query; *q != '\0'; q++) {
-      bool keep = is_path_safe(*q) || *q == '%' || *q == '?';
-      if (!append_encoded(out, out_size, &pos, *q, keep)) {
+      bool keep = http_is_path_safe(*q) || *q == '%' || *q == '?';
+      if (!http_append_encoded(out, out_size, &pos, *q, keep)) {
         return -1;
       }
     }
   }
 
-  out[pos] = '\0';
   return 0;
 }
 
@@ -1360,12 +1375,6 @@ void http_send_redirect(net_conn_t *conn,
                         const char *location,
                         const char *server_header,
                         bool is_private) {
-  const char *reason = status_reason(status);
-  char date_line[HTTP_MAX_DATE + 16];
-  format_date_header(date_line, sizeof(date_line));
-  char srv_line[160];
-  format_server_header(server_header, srv_line, sizeof(srv_line));
-
   const char *cache_ctl;
   if (is_private) {
     cache_ctl = "private, no-store";
@@ -1377,24 +1386,19 @@ void http_send_redirect(net_conn_t *conn,
 
   /* Buffer accommodates up to REDIRECTS_MAX_LOCATION (8192 bytes) plus response headers. */
   char header[8192 + 1024];
-  int hlen = snprintf(
-      header,
-      sizeof(header),
-      "HTTP/1.1 %d %s\r\n"
-      "%s%s" SECURITY_HEADERS
-      "Location: %s\r\n"
-      "Cache-Control: %s\r\n"
-      "Content-Length: 0\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      status,
-      reason,
-      date_line,
-      srv_line,
-      location,
-      cache_ctl);
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    net_conn_write_all(conn, header, (size_t)hlen);
+  int plen = format_response_preamble(header, sizeof(header), status, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "Location: %s\r\n"
+                                   "Cache-Control: %s\r\n"
+                                   "Content-Length: 0\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   location,
+                                   cache_ctl)
+                        : -1;
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    net_conn_write_all(conn, header, (size_t)(plen + rlen));
   }
 }
 
@@ -1438,32 +1442,28 @@ static bool try_open_precompressed(const char *orig_path,
 static void send_range_not_satisfiable(net_conn_t *conn,
                                        int64_t total_size,
                                        bool is_head,
-                                       const char *date_line,
-                                       const char *srv_line,
+                                       const char *server_header,
                                        bool is_private) {
   const char *body = "416 Range Not Satisfiable\n";
   size_t blen = strlen(body);
   const char *cache_line = is_private ? "Cache-Control: private, no-store\r\n" : "";
 
   char header[1024];
-  int hlen = snprintf(
-      header,
-      sizeof(header),
-      "HTTP/1.1 416 Range Not Satisfiable\r\n"
-      "%s%s" SECURITY_HEADERS
-      "%s"
-      "Content-Range: bytes */%lld\r\n"
-      "Content-Type: text/plain; charset=utf-8\r\n"
-      "Content-Length: %zu\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      date_line,
-      srv_line,
-      cache_line,
-      (long long)total_size,
-      blen);
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    if (net_conn_write_all(conn, header, (size_t)hlen) >= 0 && !is_head) {
+  int plen = format_response_preamble(header, sizeof(header), 416, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "%s"
+                                   "Content-Range: bytes */%lld\r\n"
+                                   "Content-Type: text/plain; charset=utf-8\r\n"
+                                   "Content-Length: %zu\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   cache_line,
+                                   (long long)total_size,
+                                   blen)
+                        : -1;
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    if (net_conn_write_all(conn, header, (size_t)(plen + rlen)) >= 0 && !is_head) {
       net_conn_write_all(conn, body, blen);
     }
   }
@@ -1520,11 +1520,6 @@ int http_serve_file(net_conn_t *conn,
   /* Authenticated responses must never be cached by shared proxies/CDNs */
   const char *cache_ctrl = is_private ? "private, no-store" : "public, max-age=3600";
 
-  char date_line[HTTP_MAX_DATE + 16];
-  format_date_header(date_line, sizeof(date_line));
-  char srv_line[160];
-  format_server_header(server_header, srv_line, sizeof(srv_line));
-
   char etag[HTTP_MAX_ETAG];
   bool has_etag = http_format_etag(
       (uint64_t)st.st_ino, (uint64_t)st.st_size, (int64_t)st.st_mtime, enc, etag, sizeof(etag));
@@ -1561,24 +1556,21 @@ int http_serve_file(net_conn_t *conn,
 
   if (not_modified) {
     char not_mod[1536];
-    int nlen = snprintf(
-        not_mod,
-        sizeof(not_mod),
-        "HTTP/1.1 304 Not Modified\r\n"
-        "%s%s" SECURITY_HEADERS
-        "%s%s"
-        "Cache-Control: %s\r\n"
-        "%s"
-        "Connection: close\r\n"
-        "\r\n",
-        date_line,
-        srv_line,
-        etag_line,
-        lm_line,
-        cache_ctrl,
-        vary_line);
-    if (nlen > 0 && (size_t)nlen < sizeof(not_mod)) {
-      net_conn_write_all(conn, not_mod, (size_t)nlen);
+    int plen = format_response_preamble(not_mod, sizeof(not_mod), 304, server_header);
+    int rlen = (plen > 0) ? snprintf(not_mod + plen,
+                                     sizeof(not_mod) - (size_t)plen,
+                                     "%s%s"
+                                     "Cache-Control: %s\r\n"
+                                     "%s"
+                                     "Connection: close\r\n"
+                                     "\r\n",
+                                     etag_line,
+                                     lm_line,
+                                     cache_ctrl,
+                                     vary_line)
+                          : -1;
+    if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(not_mod)) {
+      net_conn_write_all(conn, not_mod, (size_t)(plen + rlen));
     }
     close(fd);
     return 304;
@@ -1602,8 +1594,7 @@ int http_serve_file(net_conn_t *conn,
       int64_t rend = 0;
       http_range_result_t rres = http_parse_range(req->range, (int64_t)st.st_size, &rstart, &rend);
       if (rres == HTTP_RANGE_UNSATISFIABLE) {
-        send_range_not_satisfiable(
-            conn, (int64_t)st.st_size, is_head, date_line, srv_line, is_private);
+        send_range_not_satisfiable(conn, (int64_t)st.st_size, is_head, server_header, is_private);
         close(fd);
         return 416;
       }
@@ -1613,36 +1604,33 @@ int http_serve_file(net_conn_t *conn,
           http_send_error(conn, 500, NULL, is_head, server_header);
           return 500;
         }
-        int64_t rlen = rend - rstart + 1;
+        int64_t rlen_bytes = rend - rstart + 1;
         char header[2048];
-        int hlen = snprintf(
-            header,
-            sizeof(header),
-            "HTTP/1.1 206 Partial Content\r\n"
-            "%s%s" SECURITY_HEADERS
-            "Content-Type: %s\r\n"
-            "Content-Length: %lld\r\n"
-            "Content-Range: bytes %lld-%lld/%lld\r\n"
-            "Accept-Ranges: bytes\r\n"
-            "%s%s"
-            "Cache-Control: %s\r\n"
-            "%s"
-            "Connection: close\r\n"
-            "\r\n",
-            date_line,
-            srv_line,
-            mime,
-            (long long)rlen,
-            (long long)rstart,
-            (long long)rend,
-            (long long)st.st_size,
-            etag_line,
-            lm_line,
-            cache_ctrl,
-            vary_line);
-        if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-          if (net_conn_write_all(conn, header, (size_t)hlen) >= 0) {
-            stream_fd_range(conn, fd, rlen);
+        int plen = format_response_preamble(header, sizeof(header), 206, server_header);
+        int rlen = (plen > 0) ? snprintf(header + plen,
+                                         sizeof(header) - (size_t)plen,
+                                         "Content-Type: %s\r\n"
+                                         "Content-Length: %lld\r\n"
+                                         "Content-Range: bytes %lld-%lld/%lld\r\n"
+                                         "Accept-Ranges: bytes\r\n"
+                                         "%s%s"
+                                         "Cache-Control: %s\r\n"
+                                         "%s"
+                                         "Connection: close\r\n"
+                                         "\r\n",
+                                         mime,
+                                         (long long)rlen_bytes,
+                                         (long long)rstart,
+                                         (long long)rend,
+                                         (long long)st.st_size,
+                                         etag_line,
+                                         lm_line,
+                                         cache_ctrl,
+                                         vary_line)
+                              : -1;
+        if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+          if (net_conn_write_all(conn, header, (size_t)(plen + rlen)) >= 0) {
+            stream_fd(conn, fd, rlen_bytes);
           }
         }
         close(fd);
@@ -1657,31 +1645,28 @@ int http_serve_file(net_conn_t *conn,
   const char *ar_line = (enc == HTTP_ENC_IDENTITY) ? "Accept-Ranges: bytes\r\n" : "";
 
   char header[2048];
-  int hlen = snprintf(
-      header,
-      sizeof(header),
-      "HTTP/1.1 200 OK\r\n"
-      "%s%s" SECURITY_HEADERS
-      "Content-Type: %s\r\n"
-      "Content-Length: %lld\r\n"
-      "%s%s%s%s%s"
-      "Cache-Control: %s\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      date_line,
-      srv_line,
-      mime,
-      (long long)st.st_size,
-      ar_line,
-      enc_line,
-      vary_line,
-      etag_line,
-      lm_line,
-      cache_ctrl);
+  int plen = format_response_preamble(header, sizeof(header), 200, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "Content-Type: %s\r\n"
+                                   "Content-Length: %lld\r\n"
+                                   "%s%s%s%s%s"
+                                   "Cache-Control: %s\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   mime,
+                                   (long long)st.st_size,
+                                   ar_line,
+                                   enc_line,
+                                   vary_line,
+                                   etag_line,
+                                   lm_line,
+                                   cache_ctrl)
+                        : -1;
 
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    if (net_conn_write_all(conn, header, (size_t)hlen) >= 0 && !is_head) {
-      stream_fd(conn, fd);
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    if (net_conn_write_all(conn, header, (size_t)(plen + rlen)) >= 0 && !is_head) {
+      stream_fd(conn, fd, -1);
     }
   }
 
@@ -1726,18 +1711,7 @@ int http_query_param(const char *query, const char *key, char *out, size_t out_s
           decoded = ' ';
           v++;
         } else if (*v == '%') {
-          if (v + 2 >= seg_end) {
-            out[0] = '\0';
-            return -1;
-          }
-          int hi = hex_value(v[1]);
-          int lo = hex_value(v[2]);
-          if (hi < 0 || lo < 0) {
-            out[0] = '\0';
-            return -1;
-          }
-          decoded = (unsigned char)((hi << 4) | lo);
-          if (decoded == 0) {
+          if (!decode_percent_byte(v, (size_t)(seg_end - v), &decoded)) {
             out[0] = '\0';
             return -1;
           }
@@ -1952,29 +1926,22 @@ int http_send_search_json(net_conn_t *conn,
   }
 
   const char *cache_ctrl = is_private ? "private, no-store" : "public, max-age=60";
-  char date_line[HTTP_MAX_DATE + 16];
-  format_date_header(date_line, sizeof(date_line));
-  char srv_line[160];
-  format_server_header(server_header, srv_line, sizeof(srv_line));
 
   char header[1024];
-  int hlen = snprintf(
-      header,
-      sizeof(header),
-      "HTTP/1.1 200 OK\r\n"
-      "%s%s" SECURITY_HEADERS
-      "Content-Type: application/json; charset=utf-8\r\n"
-      "Content-Length: %zu\r\n"
-      "Cache-Control: %s\r\n"
-      "Connection: close\r\n"
-      "\r\n",
-      date_line,
-      srv_line,
-      jb.len,
-      cache_ctrl);
+  int plen = format_response_preamble(header, sizeof(header), 200, server_header);
+  int rlen = (plen > 0) ? snprintf(header + plen,
+                                   sizeof(header) - (size_t)plen,
+                                   "Content-Type: application/json; charset=utf-8\r\n"
+                                   "Content-Length: %zu\r\n"
+                                   "Cache-Control: %s\r\n"
+                                   "Connection: close\r\n"
+                                   "\r\n",
+                                   jb.len,
+                                   cache_ctrl)
+                        : -1;
 
-  if (hlen > 0 && (size_t)hlen < sizeof(header)) {
-    if (net_conn_write_all(conn, header, (size_t)hlen) >= 0 && !is_head && jb.len > 0) {
+  if (plen > 0 && rlen > 0 && (size_t)(plen + rlen) < sizeof(header)) {
+    if (net_conn_write_all(conn, header, (size_t)(plen + rlen)) >= 0 && !is_head && jb.len > 0) {
       net_conn_write_all(conn, jb.data, jb.len);
     }
   }

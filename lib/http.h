@@ -85,6 +85,28 @@ typedef struct {
  */
 int http_url_decode(const char *src, char *dst, size_t dst_size);
 
+/* Returns true if c may appear unencoded in a URL path (RFC 3986 pchar + '/'). */
+bool http_is_path_safe(unsigned char c);
+
+/*
+ * Appends byte c into out[0..out_size) updating *pos, percent-encoding whenever
+ * keep is false, and NUL-terminating out. Returns false on overflow.
+ */
+bool http_append_encoded(char *out, size_t out_size, size_t *pos, unsigned char c, bool keep);
+
+/*
+ * Splits an origin-form request target ("/path[?query][#frag]") of target_len
+ * bytes: URL-decodes and validates the path into out_path, and copies the raw
+ * query (without '?' or '#') into out_query. Returns 0 on success, -1 on
+ * malformed percent-encoding, unsafe control characters, or buffer overflow.
+ */
+int http_split_target(const char *target,
+                      size_t target_len,
+                      char *out_path,
+                      size_t path_size,
+                      char *out_query,
+                      size_t query_size);
+
 /*
  * Parses an HTTP/1.x request buffer (up to CRLFCRLF) into req.
  * Strips query strings/fragments, URL-decodes the target path, and extracts

@@ -89,9 +89,6 @@
 #define REQUEST_DEADLINE_SEC 10
 #define RESPONSE_DEADLINE_SEC 300
 
-/* Max length of the -s Server header value. */
-#define MAX_SERVER_ID_LEN 128
-
 // Using lldb on OSX, we can't debug child processes with VSC
 #define USE_MULTIPROCESS true
 
@@ -505,15 +502,25 @@ static void warn_if_search_shadowed(const char *docroot_real) {
   }
 }
 
-/* Returns human-readable name for log_mode_t. */
-static const char *log_mode_name(log_mode_t mode) {
-  switch (mode) {
-    case LOG_MODE_ANON:   return "anon";
-    case LOG_MODE_NONE:   return "none";
-    case LOG_MODE_ERRORS: return "errors";
-    case LOG_MODE_FULL:   return "full";
+/*
+ * Canonicalizes docroot via realpath(), verifies it is a directory, and when
+ * check_access is true verifies read/traversal (R_OK | X_OK) permissions.
+ */
+static bool resolve_docroot(const char *path, char out_real[PATH_MAX], bool check_access) {
+  if (realpath(path, out_real) == NULL) {
+    fprintf(stderr, "Invalid docroot '%s': %s\n", path, strerror(errno));
+    return false;
   }
-  return "anon";
+  struct stat root_st;
+  if (stat(out_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
+    fprintf(stderr, "Docroot '%s' is not a directory\n", out_real);
+    return false;
+  }
+  if (check_access && access(out_real, R_OK | X_OK) != 0) {
+    fprintf(stderr, "Docroot '%s' is not accessible: %s\n", out_real, strerror(errno));
+    return false;
+  }
+  return true;
 }
 
 /*
@@ -559,29 +566,20 @@ static int run_inspect_mode(const bzot_config_t *cfg,
                             ? (cfg->enable_search || (!inspect_redirects && test_input != NULL))
                             : (cfg->enable_search || !inspect_redirects);
 
+  if (inspect_config && cfg->tls_cert != NULL && !tls_is_supported()) {
+    fprintf(stderr,
+            "TLS configured in '%s', but bzot was built without TLS support (TLS=0)\n",
+            config_file);
+    return EXIT_FAILURE;
+  }
+
+  char docroot_real[PATH_MAX] = "";
+  if ((inspect_config || inspect_search) &&
+      !resolve_docroot(cfg->docroot, docroot_real, inspect_config)) {
+    return EXIT_FAILURE;
+  }
+
   if (inspect_config) {
-    if (cfg->tls_cert != NULL && !tls_is_supported()) {
-      fprintf(stderr,
-              "TLS configured in '%s', but bzot was built without TLS support (TLS=0)\n",
-              config_file);
-      return EXIT_FAILURE;
-    }
-
-    char docroot_real[PATH_MAX];
-    if (realpath(cfg->docroot, docroot_real) == NULL) {
-      fprintf(stderr, "Invalid docroot '%s': %s\n", cfg->docroot, strerror(errno));
-      return EXIT_FAILURE;
-    }
-    struct stat root_st;
-    if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
-      fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
-      return EXIT_FAILURE;
-    }
-    if (access(docroot_real, R_OK | X_OK) != 0) {
-      fprintf(stderr, "Docroot '%s' is not accessible: %s\n", docroot_real, strerror(errno));
-      return EXIT_FAILURE;
-    }
-
     char tls_cert_real[PATH_MAX] = "";
     char tls_key_real[PATH_MAX] = "";
     char tls_ca_real[PATH_MAX] = "";
@@ -628,7 +626,7 @@ static int run_inspect_mode(const bzot_config_t *cfg,
            (cfg->tls_cert != NULL) ? "https" : "http",
            docroot_real,
            (cfg->user != NULL) ? cfg->user : "(current)",
-           log_mode_name(cfg->log_mode),
+           config_log_mode_name(cfg->log_mode),
            (cfg->send_server_header && cfg->server_identity != NULL) ? cfg->server_identity
                                                                     : "(disabled)",
            cfg->enable_precompressed ? "enabled" : "disabled",
@@ -651,16 +649,6 @@ static int run_inspect_mode(const bzot_config_t *cfg,
   if (inspect_search) {
     if (inspect_config) {
       putchar('\n');
-    }
-    char docroot_real[PATH_MAX];
-    if (realpath(cfg->docroot, docroot_real) == NULL) {
-      fprintf(stderr, "Invalid docroot '%s': %s\n", cfg->docroot, strerror(errno));
-      return EXIT_FAILURE;
-    }
-    struct stat root_st;
-    if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
-      fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
-      return EXIT_FAILURE;
     }
 
     search_index_t *idx = search_build_index(docroot_real);
@@ -773,46 +761,17 @@ static int run_inspect_mode(const bzot_config_t *cfg,
         return EXIT_FAILURE;
       }
 
-      const char *frag = strchr(test_input, '#');
-      const char *qmark = strchr(test_input, '?');
-      if (frag != NULL && qmark != NULL && frag < qmark) {
-        qmark = NULL;
-      }
-
-      size_t path_len = (qmark != NULL) ? (size_t)(qmark - test_input)
-                        : (frag != NULL) ? (size_t)(frag - test_input)
-                                         : strlen(test_input);
-      if (path_len == 0 || path_len >= HTTP_MAX_PATH) {
-        fprintf(stderr, "Test path '%s' exceeds maximum path length\n", test_input);
-        redirects_free(tbl);
-        return EXIT_FAILURE;
-      }
-
-      char raw_path[HTTP_MAX_PATH];
-      memcpy(raw_path, test_input, path_len);
-      raw_path[path_len] = '\0';
-
       char decoded_path[HTTP_MAX_PATH];
-      if (http_url_decode(raw_path, decoded_path, sizeof(decoded_path)) != 0) {
-        fprintf(stderr, "Test path '%s' has invalid percent-encoding\n", test_input);
+      char raw_query[HTTP_MAX_PATH];
+      if (http_split_target(test_input,
+                            strlen(test_input),
+                            decoded_path,
+                            sizeof(decoded_path),
+                            raw_query,
+                            sizeof(raw_query)) != 0) {
+        fprintf(stderr, "Invalid test path '%s'\n", test_input);
         redirects_free(tbl);
         return EXIT_FAILURE;
-      }
-
-      char raw_query[HTTP_MAX_PATH];
-      raw_query[0] = '\0';
-      if (qmark != NULL) {
-        const char *qstart = qmark + 1;
-        size_t qlen = (frag != NULL) ? (size_t)(frag - qstart) : strlen(qstart);
-        if (qlen >= sizeof(raw_query)) {
-          fprintf(stderr, "Test path '%s' query exceeds maximum length\n", test_input);
-          redirects_free(tbl);
-          return EXIT_FAILURE;
-        }
-        if (qlen > 0) {
-          memcpy(raw_query, qstart, qlen);
-          raw_query[qlen] = '\0';
-        }
       }
 
       redirect_match_t match;
@@ -1083,22 +1042,22 @@ int main(int argc, char **argv) {
       case 'f':
         config_file = optarg;
         break;
-      case 'p': {
-        char *end = NULL;
-        long val = strtol(optarg, &end, 10);
-        if (end == optarg || *end != '\0' || val < 1 || val > 65535) {
+      case 'p':
+        if (!config_parse_port(optarg, &cli_cfg.port)) {
           fprintf(stderr, "Invalid port: %s\n", optarg);
           return EXIT_FAILURE;
         }
-        cli_cfg.port = (int)val;
         cli_set_port = true;
         break;
-      }
       case 'd':
         cli_cfg.docroot = optarg;
         cli_set_docroot = true;
         break;
       case 'b':
+        if (!config_validate_bind_addr(optarg)) {
+          fprintf(stderr, "Invalid bind address: %s\n", optarg);
+          return EXIT_FAILURE;
+        }
         cli_cfg.bind_addr = optarg;
         cli_set_bind = true;
         break;
@@ -1107,16 +1066,10 @@ int main(int argc, char **argv) {
           cli_cfg.send_server_header = false;
           cli_cfg.server_identity = NULL;
         } else {
-          size_t id_len = strlen(optarg);
-          bool id_ok = id_len <= MAX_SERVER_ID_LEN;
-          for (size_t i = 0; id_ok && i < id_len; i++) {
-            unsigned char c = (unsigned char)optarg[i];
-            id_ok = c >= 0x20 && c < 0x7F; /* printable ASCII only: no CR/LF header injection */
-          }
-          if (!id_ok) {
+          if (!config_validate_server_id(optarg)) {
             fprintf(stderr,
                     "Invalid server_id: must be printable ASCII, at most %d chars\n",
-                    MAX_SERVER_ID_LEN);
+                    CONFIG_MAX_SERVER_ID_LEN);
             return EXIT_FAILURE;
           }
           cli_cfg.send_server_header = true;
@@ -1170,15 +1123,7 @@ int main(int argc, char **argv) {
         cli_set_precompressed = true;
         break;
       case 'L':
-        if (strcmp(optarg, "anon") == 0) {
-          cli_cfg.log_mode = LOG_MODE_ANON;
-        } else if (strcmp(optarg, "errors") == 0) {
-          cli_cfg.log_mode = LOG_MODE_ERRORS;
-        } else if (strcmp(optarg, "none") == 0) {
-          cli_cfg.log_mode = LOG_MODE_NONE;
-        } else if (strcmp(optarg, "full") == 0) {
-          cli_cfg.log_mode = LOG_MODE_FULL;
-        } else {
+        if (!config_parse_log_mode(optarg, &cli_cfg.log_mode)) {
           fprintf(stderr,
                   "Invalid log mode '%s': expected anon, errors, none, or full\n",
                   optarg);
@@ -1215,13 +1160,19 @@ int main(int argc, char **argv) {
     return run_passwd_mode(passwd_user, cli_cfg.auth_file);
   }
 
+  int exit_code = EXIT_FAILURE;
+  int server_sockfd = -1;
+  tls_ctx_t *tls_ctx = NULL;
+  auth_store_t *auth_store = NULL;
+  search_index_t *search_idx = NULL;
+  redirect_table_t *redirects = NULL;
   config_doc_t *conf_doc = NULL;
   char config_real[PATH_MAX] = "";
   bool conf_realm_set = false;
   if (config_file != NULL) {
     conf_doc = config_load(config_file);
     if (conf_doc == NULL) {
-      return EXIT_FAILURE;
+      goto cleanup;
     }
     if (realpath(config_file, config_real) == NULL) {
       config_real[0] = '\0';
@@ -1278,99 +1229,73 @@ int main(int argc, char **argv) {
 
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
     fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
   if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
     fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
   if (realm_set && cfg.auth_file == NULL) {
     fprintf(stderr, "-R <realm> requires -A <auth_file>\n");
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
   if (cfg.auth_file != NULL && !auth_validate_realm(cfg.auth_realm)) {
     fprintf(stderr,
             "Invalid realm: must be 1..%d printable ASCII chars without '\"' or '\\\\'\n",
             AUTH_MAX_REALM_LEN);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
   if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL) {
     fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   if (inspect_mode) {
-    int rc = run_inspect_mode(&cfg, config_file, config_real, inspect_test);
-    config_free(conf_doc);
-    return rc;
+    exit_code = run_inspect_mode(&cfg, config_file, config_real, inspect_test);
+    goto cleanup;
   }
 
   /* Never serve requests as root: a single bug would then mean full system compromise */
   if (geteuid() == 0 && cfg.user == NULL) {
     fprintf(stderr,
             "Refusing to run as root: pass -u <user> to drop privileges after binding\n");
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   const char *server_header = cfg.send_server_header ? cfg.server_identity : NULL;
 
   char docroot_real[PATH_MAX];
-  if (realpath(cfg.docroot, docroot_real) == NULL) {
-    fprintf(stderr, "Invalid docroot '%s': %s\n", cfg.docroot, strerror(errno));
-    config_free(conf_doc);
-    return EXIT_FAILURE;
-  }
-  struct stat root_st;
-  if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
-    fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+  if (!resolve_docroot(cfg.docroot, docroot_real, false)) {
+    goto cleanup;
   }
 
   /*
    * Load TLS cert/private key and Basic Auth credentials before dropping
    * privileges, since both files are typically mode 0600 owned by root.
    */
-  tls_ctx_t *tls_ctx = NULL;
   if (cfg.tls_cert != NULL) {
     tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key, cfg.tls_client_ca);
     if (tls_ctx == NULL) {
-      config_free(conf_doc);
-      return EXIT_FAILURE;
+      goto cleanup;
     }
   }
 
-  auth_store_t *auth_store = NULL;
   if (cfg.auth_file != NULL) {
     auth_store = auth_load(cfg.auth_file);
     if (auth_store == NULL) {
-      tls_shutdown(tls_ctx);
-      config_free(conf_doc);
-      return EXIT_FAILURE;
+      goto cleanup;
     }
   }
 
   if (!setup_signals()) {
     fprintf(stderr, "Failed to setup signal handlers: %s\n", strerror(errno));
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
-  int server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_sockfd == -1) {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   /*
@@ -1386,50 +1311,29 @@ int main(int argc, char **argv) {
   server.sin_port = htons((uint16_t)cfg.port);
   if (inet_pton(AF_INET, cfg.bind_addr, &server.sin_addr) != 1) {
     fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
-    close(server_sockfd);
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   if (bind(server_sockfd, (struct sockaddr *)&server, sizeof(server)) == -1) {
     fprintf(stderr, "Bind failed on %s:%d: %s\n", cfg.bind_addr, cfg.port, strerror(errno));
-    close(server_sockfd);
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   if (listen(server_sockfd, LISTEN_BACKLOG) == -1) {
     fprintf(stderr, "Listen failed on endpoint socket: %s\n", strerror(errno));
-    close(server_sockfd);
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
   /* Drop root privileges after privileged bind(), TLS key loading, and auth loading */
   if (cfg.user != NULL && !drop_privileges(cfg.user)) {
-    close(server_sockfd);
-    auth_free(auth_store);
-    tls_shutdown(tls_ctx);
-    config_free(conf_doc);
-    return EXIT_FAILURE;
+    goto cleanup;
   }
 
-  search_index_t *search_idx = NULL;
   if (cfg.enable_search) {
     search_idx = search_build_index(docroot_real);
     if (search_idx == NULL) {
       fprintf(stderr, "Failed to build search index for '%s'\n", docroot_real);
-      close(server_sockfd);
-      auth_free(auth_store);
-      tls_shutdown(tls_ctx);
-      config_free(conf_doc);
-      return EXIT_FAILURE;
+      goto cleanup;
     }
     warn_if_search_shadowed(docroot_real);
   }
@@ -1439,17 +1343,11 @@ int main(int argc, char **argv) {
    * with identical permissions. Load before realpath() so O_NOFOLLOW rejects
    * symlinks first.
    */
-  redirect_table_t *redirects = NULL;
   char redirects_real[PATH_MAX] = "";
   if (cfg.redirects_file != NULL) {
     redirects = redirects_load(cfg.redirects_file);
     if (redirects == NULL) {
-      search_free(search_idx);
-      close(server_sockfd);
-      auth_free(auth_store);
-      tls_shutdown(tls_ctx);
-      config_free(conf_doc);
-      return EXIT_FAILURE;
+      goto cleanup;
     }
     if (realpath(cfg.redirects_file, redirects_real) == NULL) {
       redirects_real[0] = '\0';
@@ -1634,12 +1532,17 @@ int main(int argc, char **argv) {
 #endif
   }
 
-  close(server_sockfd);
+  exit_code = EXIT_SUCCESS;
+  puts("bzot shutting down.");
+
+cleanup:
   redirects_free(redirects);
   search_free(search_idx);
+  if (server_sockfd >= 0) {
+    close(server_sockfd);
+  }
   auth_free(auth_store);
   tls_shutdown(tls_ctx);
   config_free(conf_doc);
-  puts("bzot shutting down.");
-  return EXIT_SUCCESS;
+  return exit_code;
 }

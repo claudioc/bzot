@@ -20,6 +20,7 @@
 #include "lib/auth.h"
 #include "lib/bcrypt.h"
 #include "lib/config.h"
+#include "lib/fs.h"
 #include "lib/http.h"
 #include "lib/mem.h"
 #include "lib/net.h"
@@ -1751,6 +1752,87 @@ static void test_config_parse_rejects_invalid(void) {
   close(saved_err);
 }
 
+/* Testing shared config/CLI validators, fs_read_file(), and http_split_target(). */
+static void test_dry_helpers(void) {
+  int port = 0;
+  assert(config_parse_port("1", &port) && port == 1);
+  assert(config_parse_port("65535", &port) && port == 65535);
+  assert(!config_parse_port("0", &port));
+  assert(!config_parse_port("65536", &port));
+  assert(!config_parse_port(" 80", &port));
+  assert(!config_parse_port("+80", &port));
+  assert(!config_parse_port("", &port));
+
+  assert(config_validate_bind_addr("127.0.0.1"));
+  assert(config_validate_bind_addr("0.0.0.0"));
+  assert(!config_validate_bind_addr("not-an-ip"));
+  assert(!config_validate_bind_addr("::1"));
+  assert(!config_validate_bind_addr(""));
+
+  assert(config_validate_server_id(""));
+  assert(config_validate_server_id("bzot/0.10.0"));
+  assert(!config_validate_server_id("bad\rid"));
+  char long_id[CONFIG_MAX_SERVER_ID_LEN + 2];
+  memset(long_id, 'a', sizeof(long_id) - 1);
+  long_id[sizeof(long_id) - 1] = '\0';
+  assert(!config_validate_server_id(long_id));
+
+  log_mode_t lm = LOG_MODE_ANON;
+  assert(config_parse_log_mode("anon", &lm) && lm == LOG_MODE_ANON);
+  assert(config_parse_log_mode("errors", &lm) && lm == LOG_MODE_ERRORS);
+  assert(config_parse_log_mode("none", &lm) && lm == LOG_MODE_NONE);
+  assert(config_parse_log_mode("full", &lm) && lm == LOG_MODE_FULL);
+  assert(!config_parse_log_mode("verbose", &lm));
+  assert(strcmp(config_log_mode_name(LOG_MODE_ERRORS), "errors") == 0);
+
+  char path[HTTP_MAX_PATH];
+  char query[HTTP_MAX_PATH];
+  const char *t1 = "/docs/my%20page?a=1&b=2#sec";
+  assert(http_split_target(t1, strlen(t1), path, sizeof(path), query, sizeof(query)) == 0);
+  assert(strcmp(path, "/docs/my page") == 0);
+  assert(strcmp(query, "a=1&b=2") == 0);
+  const char *t2 = "/bad%ZZpath?x=1";
+  assert(http_split_target(t2, strlen(t2), path, sizeof(path), query, sizeof(query)) == -1);
+  const char *t3 = "/ok?bad ctrl=1";
+  assert(http_split_target(t3, strlen(t3), path, sizeof(path), query, sizeof(query)) == -1);
+
+  char tmp_template[] = "/tmp/bzot_fs_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+  char fpath[PATH_MAX + 32];
+  char epath[PATH_MAX + 32];
+  char lpath[PATH_MAX + 32];
+  assert((size_t)snprintf(fpath, sizeof(fpath), "%s/data.txt", tmpdir) < sizeof(fpath));
+  assert((size_t)snprintf(epath, sizeof(epath), "%s/empty.txt", tmpdir) < sizeof(epath));
+  assert((size_t)snprintf(lpath, sizeof(lpath), "%s/link.txt", tmpdir) < sizeof(lpath));
+
+  FILE *f = fopen(fpath, "w");
+  assert(f != NULL);
+  fputs("hello world", f);
+  fclose(f);
+  FILE *ef = fopen(epath, "w");
+  assert(ef != NULL);
+  fclose(ef);
+  assert(symlink(fpath, lpath) == 0);
+
+  size_t rlen = 0;
+  char *data = fs_read_file(fpath, 1024, false, NULL, &rlen);
+  assert(data != NULL && rlen == 11 && strcmp(data, "hello world") == 0);
+  free(data);
+
+  assert(fs_read_file(fpath, 4, true, NULL, &rlen) == NULL);
+  assert(fs_read_file(epath, 1024, false, NULL, &rlen) == NULL);
+  char *empty = fs_read_file(epath, 1024, true, NULL, &rlen);
+  assert(empty != NULL && rlen == 0 && empty[0] == '\0');
+  free(empty);
+  assert(fs_read_file(lpath, 1024, true, NULL, &rlen) == NULL);
+
+  unlink(lpath);
+  unlink(epath);
+  unlink(fpath);
+  rmdir(tmpdir);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1784,6 +1866,7 @@ int main(void) {
   test_http_parse_range();
   test_config_parse_and_load();
   test_config_parse_rejects_invalid();
+  test_dry_helpers();
 
   puts("All C unit tests passed.");
   return 0;

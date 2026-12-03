@@ -23,17 +23,14 @@
 
 #include "config.h"
 #include "auth.h"
+#include "fs.h"
 
 #include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -131,22 +128,83 @@ static char *resolve_config_path(const char *base_dir, const char *val) {
   return out;
 }
 
-/* Parses a port string strictly in [1..65535]; returns -1 if invalid. */
-static int parse_port_value(const char *val) {
-  if (val == NULL || val[0] == '\0') {
-    return -1;
+bool config_parse_port(const char *val, int *out_port) {
+  if (val == NULL || val[0] == '\0' || out_port == NULL) {
+    return false;
   }
   long port = 0;
   for (const char *p = val; *p != '\0'; p++) {
     if (*p < '0' || *p > '9') {
-      return -1;
+      return false;
     }
     port = port * 10 + (*p - '0');
     if (port > 65535) {
-      return -1;
+      return false;
     }
   }
-  return (port >= 1 && port <= 65535) ? (int)port : -1;
+  if (port < 1 || port > 65535) {
+    return false;
+  }
+  *out_port = (int)port;
+  return true;
+}
+
+bool config_validate_bind_addr(const char *val) {
+  if (val == NULL || val[0] == '\0') {
+    return false;
+  }
+  struct in_addr addr;
+  return inet_pton(AF_INET, val, &addr) == 1;
+}
+
+bool config_validate_server_id(const char *val) {
+  if (val == NULL) {
+    return false;
+  }
+  size_t len = strlen(val);
+  if (len > CONFIG_MAX_SERVER_ID_LEN) {
+    return false;
+  }
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)val[i];
+    if (c < 0x20 || c >= 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool config_parse_log_mode(const char *val, log_mode_t *out_mode) {
+  if (val == NULL || out_mode == NULL) {
+    return false;
+  }
+  if (strcmp(val, "anon") == 0) {
+    *out_mode = LOG_MODE_ANON;
+    return true;
+  }
+  if (strcmp(val, "errors") == 0) {
+    *out_mode = LOG_MODE_ERRORS;
+    return true;
+  }
+  if (strcmp(val, "none") == 0) {
+    *out_mode = LOG_MODE_NONE;
+    return true;
+  }
+  if (strcmp(val, "full") == 0) {
+    *out_mode = LOG_MODE_FULL;
+    return true;
+  }
+  return false;
+}
+
+const char *config_log_mode_name(log_mode_t mode) {
+  switch (mode) {
+    case LOG_MODE_ANON:   return "anon";
+    case LOG_MODE_NONE:   return "none";
+    case LOG_MODE_ERRORS: return "errors";
+    case LOG_MODE_FULL:   return "full";
+  }
+  return "anon";
 }
 
 /* Parses a strict boolean token ("true" or "false"); returns false on invalid tokens. */
@@ -269,23 +327,21 @@ static bool assign_key_value(config_doc_t *doc,
 
   switch (kid) {
     case CONFIG_KEY_PORT: {
-      int port = parse_port_value(val);
-      if (port < 0) {
+      int port = 0;
+      if (!config_parse_port(val, &port)) {
         fprintf(stderr, "%s:%zu: invalid port '%s' (expected 1..65535)\n", src_name, line_no, val);
         return false;
       }
       doc->port = port;
       return true;
     }
-    case CONFIG_KEY_BIND: {
-      struct in_addr addr;
-      if (inet_pton(AF_INET, val, &addr) != 1) {
+    case CONFIG_KEY_BIND:
+      if (!config_validate_bind_addr(val)) {
         fprintf(stderr, "%s:%zu: invalid IPv4 bind address '%s'\n", src_name, line_no, val);
         return false;
       }
       doc->bind_addr = strdup(val);
       return doc->bind_addr != NULL;
-    }
     case CONFIG_KEY_DOCROOT:
       if (val[0] == '\0') {
         fprintf(stderr, "%s:%zu: docroot cannot be empty\n", src_name, line_no);
@@ -299,20 +355,13 @@ static bool assign_key_value(config_doc_t *doc,
         doc->server_identity = NULL;
         return true;
       }
-      if (strlen(val) > CONFIG_MAX_SERVER_ID_LEN) {
+      if (!config_validate_server_id(val)) {
         fprintf(stderr,
-                "%s:%zu: server header exceeds %d chars\n",
+                "%s:%zu: invalid server header (printable ASCII, max %d chars)\n",
                 src_name,
                 line_no,
                 CONFIG_MAX_SERVER_ID_LEN);
         return false;
-      }
-      for (const char *p = val; *p != '\0'; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20 || c >= 0x7F) {
-          fprintf(stderr, "%s:%zu: server header must be printable ASCII\n", src_name, line_no);
-          return false;
-        }
       }
       doc->send_server_header = true;
       doc->server_identity = strdup(val);
@@ -394,15 +443,7 @@ static bool assign_key_value(config_doc_t *doc,
       }
       return true;
     case CONFIG_KEY_LOG:
-      if (strcmp(val, "anon") == 0) {
-        doc->log_mode = LOG_MODE_ANON;
-      } else if (strcmp(val, "errors") == 0) {
-        doc->log_mode = LOG_MODE_ERRORS;
-      } else if (strcmp(val, "none") == 0) {
-        doc->log_mode = LOG_MODE_NONE;
-      } else if (strcmp(val, "full") == 0) {
-        doc->log_mode = LOG_MODE_FULL;
-      } else {
+      if (!config_parse_log_mode(val, &doc->log_mode)) {
         fprintf(stderr,
                 "%s:%zu: invalid log mode '%s' (expected anon, errors, none, or full)\n",
                 src_name,
@@ -566,62 +607,11 @@ config_doc_t *config_parse(const char *buf,
 }
 
 config_doc_t *config_load(const char *file_path) {
-  if (file_path == NULL || file_path[0] == '\0') {
-    return NULL;
-  }
-
-  int fd = open(file_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) {
-    fprintf(stderr, "Failed to open config file '%s': %s\n", file_path, strerror(errno));
-    return NULL;
-  }
-
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    fprintf(stderr, "Failed to stat config file '%s': %s\n", file_path, strerror(errno));
-    close(fd);
-    return NULL;
-  }
-  if (!S_ISREG(st.st_mode)) {
-    fprintf(stderr, "Config path '%s' is not a regular file\n", file_path);
-    close(fd);
-    return NULL;
-  }
-  if (st.st_size < 0 || (size_t)st.st_size > CONFIG_MAX_FILE_BYTES) {
-    fprintf(stderr,
-            "Config file '%s' exceeds maximum size (%d bytes)\n",
-            file_path,
-            CONFIG_MAX_FILE_BYTES);
-    close(fd);
-    return NULL;
-  }
-
-  size_t size = (size_t)st.st_size;
-  char *buf = malloc(size + 1);
-  if (buf == NULL) {
-    close(fd);
-    return NULL;
-  }
-
   size_t total = 0;
-  while (total < size) {
-    ssize_t n = read(fd, buf + total, size - total);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      fprintf(stderr, "Failed to read config file '%s': %s\n", file_path, strerror(errno));
-      free(buf);
-      close(fd);
-      return NULL;
-    }
-    if (n == 0) {
-      break;
-    }
-    total += (size_t)n;
+  char *buf = fs_read_file(file_path, CONFIG_MAX_FILE_BYTES, true, "config file", &total);
+  if (buf == NULL) {
+    return NULL;
   }
-  close(fd);
-  buf[total] = '\0';
 
   char real_buf[PATH_MAX];
   const char *base_dir = NULL;

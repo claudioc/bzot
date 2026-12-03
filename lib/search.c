@@ -23,10 +23,10 @@
 #endif
 
 #include "search.h"
+#include "fs.h"
+#include "http.h"
 
 #include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -36,7 +36,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -981,20 +980,11 @@ static int cmp_discovered_file(const void *a, const void *b) {
   return strcmp(fa->rel_path, fb->rel_path);
 }
 
-/* URL path bytes allowed unencoded in search result links (matches lib/http.c). */
-static bool is_url_path_safe(unsigned char c) {
-  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-    return true;
-  }
-  return strchr("-._~!$&'()*+,;=:@/", c) != NULL && c != '\0';
-}
-
 /*
  * Maps a relative file path (e.g. "posts/foo/index.html") to a percent-encoded
  * HTTP URL path ("/posts/foo/"), matching static index.html resolution case-sensitively.
  */
 static char *rel_path_to_url(const char *rel_path) {
-  static const char hex[] = "0123456789ABCDEF";
   size_t len = strlen(rel_path);
   size_t raw_len = len;
 
@@ -1011,7 +1001,8 @@ static char *rel_path_to_url(const char *rel_path) {
   if (raw_len > (SIZE_MAX - 2) / 3) {
     return NULL;
   }
-  char *url = malloc(raw_len * 3 + 2);
+  size_t url_size = raw_len * 3 + 2;
+  char *url = malloc(url_size);
   if (url == NULL) {
     return NULL;
   }
@@ -1020,60 +1011,57 @@ static char *rel_path_to_url(const char *rel_path) {
   url[out++] = '/';
   for (size_t i = 0; i < raw_len; i++) {
     unsigned char c = (unsigned char)rel_path[i];
-    if (is_url_path_safe(c)) {
-      url[out++] = (char)c;
-    } else {
-      url[out++] = '%';
-      url[out++] = hex[c >> 4];
-      url[out++] = hex[c & 0x0F];
-    }
+    (void)http_append_encoded(url, url_size, &out, c, http_is_path_safe(c));
   }
-  url[out] = '\0';
   return url;
 }
 
-/* Reads an entire bounded regular file into a newly allocated buffer (FIFO-safe). */
-static char *read_bounded_file(const char *path, size_t *out_len) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) {
-    return NULL;
-  }
+/*
+ * Reads the next normalized token (length >= SEARCH_MIN_TERM_LEN) from
+ * text[*pos..len), advancing *pos and writing NUL-terminated bytes to tok,
+ * length to *out_len, and optional byte start offset to *out_start.
+ */
+static bool next_search_token(const char *text,
+                              size_t len,
+                              size_t *pos,
+                              char tok[SEARCH_MAX_TERM_LEN + 1],
+                              size_t *out_len,
+                              size_t *out_start) {
+  size_t tlen = 0;
+  size_t start = 0;
 
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-      (size_t)st.st_size > SEARCH_MAX_FILE_BYTES) {
-    close(fd);
-    return NULL;
-  }
-
-  size_t size = (size_t)st.st_size;
-  char *buf = malloc(size + 1);
-  if (buf == NULL) {
-    close(fd);
-    return NULL;
-  }
-
-  size_t total = 0;
-  while (total < size) {
-    ssize_t n = read(fd, buf + total, size - total);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
+  while (*pos < len) {
+    size_t prev_pos = *pos;
+    uint32_t cp = next_utf8_cp(text, len, pos);
+    char norm = fold_latin_cp(cp);
+    if (norm != 0) {
+      if (tlen == 0) {
+        start = prev_pos;
       }
-      free(buf);
-      close(fd);
-      return NULL;
+      if (tlen < SEARCH_MAX_TERM_LEN) {
+        tok[tlen++] = norm;
+      }
+    } else if (tlen >= SEARCH_MIN_TERM_LEN) {
+      tok[tlen] = '\0';
+      *out_len = tlen;
+      if (out_start != NULL) {
+        *out_start = start;
+      }
+      return true;
+    } else {
+      tlen = 0;
     }
-    if (n == 0) {
-      break;
-    }
-    total += (size_t)n;
   }
 
-  close(fd);
-  buf[total] = '\0';
-  *out_len = total;
-  return buf;
+  if (tlen >= SEARCH_MIN_TERM_LEN) {
+    tok[tlen] = '\0';
+    *out_len = tlen;
+    if (out_start != NULL) {
+      *out_start = start;
+    }
+    return true;
+  }
+  return false;
 }
 
 /* FNV-1a 64-bit hash for temporary inverted-index term lookup. */
@@ -1224,29 +1212,7 @@ static bool index_field(search_index_t *idx,
   char tok[SEARCH_MAX_TERM_LEN + 1];
   size_t tlen = 0;
 
-  while (pos < len) {
-    uint32_t cp = next_utf8_cp(text, len, &pos);
-    char norm = fold_latin_cp(cp);
-    if (norm != 0) {
-      if (tlen < SEARCH_MAX_TERM_LEN) {
-        tok[tlen++] = norm;
-      }
-    } else if (tlen > 0) {
-      if (tlen >= SEARCH_MIN_TERM_LEN) {
-        tok[tlen] = '\0';
-        if (!add_posting(idx, th, tok, tlen, doc_id, field_bit)) {
-          return false;
-        }
-        if (token_counter != NULL) {
-          *token_counter += 1.0;
-        }
-      }
-      tlen = 0;
-    }
-  }
-
-  if (tlen >= SEARCH_MIN_TERM_LEN) {
-    tok[tlen] = '\0';
+  while (next_search_token(text, len, &pos, tok, &tlen, NULL)) {
     if (!add_posting(idx, th, tok, tlen, doc_id, field_bit)) {
       return false;
     }
@@ -1303,7 +1269,7 @@ search_index_t *search_build_index(const char *docroot_real) {
 
   for (size_t i = 0; i < files.count; i++) {
     size_t raw_len = 0;
-    char *raw = read_bounded_file(files.items[i].full_path, &raw_len);
+    char *raw = fs_read_file(files.items[i].full_path, SEARCH_MAX_FILE_BYTES, false, NULL, &raw_len);
     if (raw == NULL) {
       continue;
     }
@@ -1534,39 +1500,19 @@ static size_t parse_query_terms(const char *query,
   char tok[SEARCH_MAX_TERM_LEN + 1];
   size_t tlen = 0;
 
-  while (pos <= qlen) {
-    char norm = 0;
-    if (pos < qlen) {
-      uint32_t cp = next_utf8_cp(query, qlen, &pos);
-      norm = fold_latin_cp(cp);
-    } else {
-      pos++;
-    }
-
-    if (norm != 0) {
-      if (tlen < SEARCH_MAX_TERM_LEN) {
-        tok[tlen++] = norm;
-      }
-    } else if (tlen > 0) {
-      if (tlen >= SEARCH_MIN_TERM_LEN) {
-        tok[tlen] = '\0';
-        bool dup = false;
-        for (size_t i = 0; i < count; i++) {
-          if (term_lens[i] == tlen && memcmp(terms[i], tok, tlen) == 0) {
-            dup = true;
-            break;
-          }
-        }
-        if (!dup && count < SEARCH_MAX_QUERY_TERMS) {
-          memcpy(terms[count], tok, tlen + 1);
-          term_lens[count] = tlen;
-          count++;
-        }
-      }
-      tlen = 0;
-      if (count >= SEARCH_MAX_QUERY_TERMS) {
+  while (count < SEARCH_MAX_QUERY_TERMS &&
+         next_search_token(query, qlen, &pos, tok, &tlen, NULL)) {
+    bool dup = false;
+    for (size_t i = 0; i < count; i++) {
+      if (term_lens[i] == tlen && memcmp(terms[i], tok, tlen) == 0) {
+        dup = true;
         break;
       }
+    }
+    if (!dup) {
+      memcpy(terms[count], tok, tlen + 1);
+      term_lens[count] = tlen;
+      count++;
     }
   }
 
@@ -1627,37 +1573,15 @@ static void build_snippet(const search_doc_t *doc,
   char tok[SEARCH_MAX_TERM_LEN + 1];
   size_t tlen = 0;
 
-  while (pos <= doc->body_len && !found) {
-    size_t prev_pos = pos;
-    char norm = 0;
-    if (pos < doc->body_len) {
-      uint32_t cp = next_utf8_cp(doc->body, doc->body_len, &pos);
-      norm = fold_latin_cp(cp);
-    } else {
-      pos++;
-    }
-
-    if (norm != 0) {
-      if (tlen == 0) {
-        word_start = prev_pos;
+  while (!found && next_search_token(doc->body, doc->body_len, &pos, tok, &tlen, &word_start)) {
+    for (size_t q = 0; q < qcount; q++) {
+      bool prefix_ok =
+          (qlens[q] >= SEARCH_MIN_PREFIX_LEN) ? (tlen >= qlens[q]) : (tlen == qlens[q]);
+      if (prefix_ok && memcmp(tok, qterms[q], qlens[q]) == 0) {
+        match_offset = word_start;
+        found = true;
+        break;
       }
-      if (tlen < SEARCH_MAX_TERM_LEN) {
-        tok[tlen++] = norm;
-      }
-    } else if (tlen > 0) {
-      if (tlen >= SEARCH_MIN_TERM_LEN) {
-        for (size_t q = 0; q < qcount; q++) {
-          bool prefix_ok = (qlens[q] >= SEARCH_MIN_PREFIX_LEN)
-                               ? (tlen >= qlens[q])
-                               : (tlen == qlens[q]);
-          if (prefix_ok && memcmp(tok, qterms[q], qlens[q]) == 0) {
-            match_offset = word_start;
-            found = true;
-            break;
-          }
-        }
-      }
-      tlen = 0;
     }
   }
 
