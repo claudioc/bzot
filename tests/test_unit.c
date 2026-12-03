@@ -19,6 +19,7 @@
  */
 #include "lib/auth.h"
 #include "lib/bcrypt.h"
+#include "lib/config.h"
 #include "lib/http.h"
 #include "lib/mem.h"
 #include "lib/net.h"
@@ -389,6 +390,18 @@ static void test_resolve_path(void) {
   assert(http_resolve_path(root_real, "/_redirects", resolved, sizeof(resolved), &redirect) == 404);
   assert(http_resolve_path(root_real, "/blog/../_redirects", resolved, sizeof(resolved), &redirect) == 404);
   unlink(redir_file);
+
+  /* Root /bzot.conf must always be hidden from static HTTP serving (404) */
+  char conf_file[PATH_MAX + 32];
+  assert((size_t)snprintf(conf_file, sizeof(conf_file), "%s/bzot.conf", root_real) <
+         sizeof(conf_file));
+  f = fopen(conf_file, "w");
+  assert(f != NULL);
+  fputs("[server]\nport = 8081\n", f);
+  fclose(f);
+  assert(http_resolve_path(root_real, "/bzot.conf", resolved, sizeof(resolved), &redirect) == 404);
+  assert(http_resolve_path(root_real, "/blog/../bzot.conf", resolved, sizeof(resolved), &redirect) == 404);
+  unlink(conf_file);
 
   unlink(dotlink);
   unlink(wkfile);
@@ -1590,6 +1603,154 @@ static void test_http_parse_range(void) {
   assert(http_parse_range("bytes=-", 100, &s, &e) == HTTP_RANGE_NONE);
 }
 
+/* Testing whether config_parse and config_load parse all [server] keys, quoting, and relative paths cleanly. */
+static void test_config_parse_and_load(void) {
+  const char *raw =
+      "# Top comment\r\n"
+      "  [ server ] # section inline comment\r\n"
+      "port = 9090\r\n"
+      "bind = 0.0.0.0 # all interfaces\r\n"
+      "docroot = ./site\r\n"
+      "server = \"\"\r\n"
+      "tls_cert = /etc/ssl/cert.pem\r\n"
+      "tls_key = certs/priv.key\r\n"
+      "tls_client_ca = \"certs/ca.pem\"\r\n"
+      "auth_file = htpasswd\r\n"
+      "auth_realm = \"My #1 Private Blog\" # keep # inside quotes\r\n"
+      "user = www-data\r\n"
+      "search = true\r\n"
+      "redirects = rules/_redirects\r\n"
+      "precompressed = false\r\n"
+      "log = errors\r\n";
+
+  config_doc_t *doc = config_parse(raw, strlen(raw), "/etc/bzot", "test.conf");
+  assert(doc != NULL);
+
+  bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
+  bool realm_set = false;
+  config_apply(doc, &cfg, &realm_set);
+
+  assert(cfg.port == 9090);
+  assert(strcmp(cfg.bind_addr, "0.0.0.0") == 0);
+  assert(strcmp(cfg.docroot, "/etc/bzot/./site") == 0);
+  assert(cfg.send_server_header == false);
+  assert(cfg.server_identity == NULL);
+  assert(strcmp(cfg.tls_cert, "/etc/ssl/cert.pem") == 0);
+  assert(strcmp(cfg.tls_key, "/etc/bzot/certs/priv.key") == 0);
+  assert(strcmp(cfg.tls_client_ca, "/etc/bzot/certs/ca.pem") == 0);
+  assert(strcmp(cfg.auth_file, "/etc/bzot/htpasswd") == 0);
+  assert(realm_set == true);
+  assert(strcmp(cfg.auth_realm, "My #1 Private Blog") == 0);
+  assert(strcmp(cfg.user, "www-data") == 0);
+  assert(cfg.enable_search == true);
+  assert(strcmp(cfg.redirects_file, "/etc/bzot/rules/_redirects") == 0);
+  assert(cfg.enable_precompressed == false);
+  assert(cfg.log_mode == LOG_MODE_ERRORS);
+  config_free(doc);
+
+  /* File loading + relative resolution against config dir + O_NOFOLLOW symlink rejection */
+  char tmp_template[] = "/tmp/bzot_conf_XXXXXX";
+  char *tmpdir = mkdtemp(tmp_template);
+  assert(tmpdir != NULL);
+  char tmp_real[PATH_MAX];
+  assert(realpath(tmpdir, tmp_real) != NULL);
+
+  char cpath[PATH_MAX + 32];
+  char lpath[PATH_MAX + 32];
+  assert((size_t)snprintf(cpath, sizeof(cpath), "%s/bzot.conf", tmp_real) < sizeof(cpath));
+  assert((size_t)snprintf(lpath, sizeof(lpath), "%s/link.conf", tmp_real) < sizeof(lpath));
+
+  FILE *f = fopen(cpath, "w");
+  assert(f != NULL);
+  fputs("[server]\ndocroot = public\nserver = \"bzot/custom\"\nlog = none\n", f);
+  fclose(f);
+  assert(symlink(cpath, lpath) == 0);
+
+  config_doc_t *fdoc = config_load(cpath);
+  assert(fdoc != NULL);
+  cfg = BZOT_DEFAULT_CONFIG;
+  realm_set = false;
+  config_apply(fdoc, &cfg, &realm_set);
+  assert(realm_set == false);
+
+  char expected_docroot[PATH_MAX + 32];
+  assert((size_t)snprintf(expected_docroot, sizeof(expected_docroot), "%s/public", tmp_real) <
+         sizeof(expected_docroot));
+  assert(strcmp(cfg.docroot, expected_docroot) == 0);
+  assert(cfg.send_server_header == true);
+  assert(strcmp(cfg.server_identity, "bzot/custom") == 0);
+  assert(cfg.log_mode == LOG_MODE_NONE);
+  config_free(fdoc);
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+  dup2(devnull, STDERR_FILENO);
+  config_doc_t *ldoc = config_load(lpath);
+  dup2(saved_err, STDERR_FILENO);
+  close(devnull);
+  close(saved_err);
+  assert(ldoc == NULL);
+
+  unlink(lpath);
+  unlink(cpath);
+  rmdir(tmp_real);
+}
+
+/* Testing whether config_parse fails fast on syntax, type, section, and duplicate errors. */
+static void test_config_parse_rejects_invalid(void) {
+  const char *bad_cases[] = {
+      "# only comments\n\n",
+      "port = 8081\n",
+      "[site example.com]\nport = 8081\n",
+      "[server]\n[server]\nport = 8081\n",
+      "[server\nport = 8081\n",
+      "[]\n",
+      "[server] trailing\n",
+      "[server]\nunknown_key = foo\n",
+      "[server]\nport = 8081\nport = 8082\n",
+      "[server]\nnot_a_kv_line\n",
+      "[server]\n= 8081\n",
+      "[server]\ndocroot =\n",
+      "[server]\ndocroot = # comment\n",
+      "[server]\ndocroot = \"\"\n",
+      "[server]\nserver = \"unclosed\n",
+      "[server]\nserver = \"ok\" trailing\n",
+      "[server]\ndocroot = foo\"bar\n",
+      "[server]\nport = 0\n",
+      "[server]\nport = 70000\n",
+      "[server]\nport = abc\n",
+      "[server]\nbind = not-an-ip\n",
+      "[server]\nbind = ::1\n",
+      "[server]\nsearch = yes\n",
+      "[server]\nprecompressed = 1\n",
+      "[server]\nlog = verbose\n",
+      "[server]\nuser = bad user\n",
+      "[server]\nauth_realm = \"bad\\\"quote\"\n",
+      "[server]\nserver = \"bad\001ctrl\"\n",
+  };
+
+  int saved_err = dup(STDERR_FILENO);
+  int devnull = open("/dev/null", O_WRONLY);
+  assert(saved_err >= 0 && devnull >= 0);
+
+  for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+    dup2(devnull, STDERR_FILENO);
+    config_doc_t *doc = config_parse(bad_cases[i], strlen(bad_cases[i]), "/tmp", "bad.conf");
+    dup2(saved_err, STDERR_FILENO);
+    assert(doc == NULL);
+  }
+
+  const char with_nul[] = "[server]\nport = 8081\0";
+  dup2(devnull, STDERR_FILENO);
+  config_doc_t *ndoc = config_parse(with_nul, sizeof(with_nul) - 1, "/tmp", "nul.conf");
+  dup2(saved_err, STDERR_FILENO);
+  assert(ndoc == NULL);
+
+  close(devnull);
+  close(saved_err);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1621,6 +1782,8 @@ int main(void) {
   test_etag_and_if_none_match();
   test_accept_encoding();
   test_http_parse_range();
+  test_config_parse_and_load();
+  test_config_parse_rejects_invalid();
 
   puts("All C unit tests passed.");
   return 0;

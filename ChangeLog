@@ -2,6 +2,20 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.10.0 - 2026-12-03
+
+### Features
+- **Configuration File (`lib/config.h`, `lib/config.c`, `-f`)**: Opt-in `-f <file>` INI parser supporting the `[server]` section across all 14 runtime settings (`port`, `bind`, `docroot`, `server`, `tls_cert`, `tls_key`, `tls_client_ca`, `auth_file`, `auth_realm`, `user`, `search`, `redirects`, `precompressed`, `log`), with relative paths resolved against the config file's parent directory.
+- **Order-Independent CLI Overrides & `-I` Path Verification**: CLI flags cleanly override `bzot.conf` regardless of argument order (`-S` enables search, `-Z` disables precompressed serving), cross-field pairs are validated after merging, and `bzot -f <file> -I` prints all full resolved paths while checking file readability.
+
+### Security & Hardening
+- Opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks rejected, `64 KiB` / `4096`-byte line caps, fail-fast on duplicate/unknown keys or sections, unquoted empty values, or trailing quote text).
+- Always hides root `/bzot.conf` and the canonical `-f` config file from static HTTP serving (`404 Not Found`), and rejects combining `-f` with `-P`.
+
+### Tests & Documentation
+- Add C unit tests in `tests/test_unit.c` (`config_parse`, `config_load`, `config_apply`, symlink/syntax rejection, `/bzot.conf` hiding) verified under `make asan`, plus end-to-end `-f`, CLI override, `-I` resolved path, `-f -P` rejection, `404` hiding, and `SIGHUP` tests in `tests/test_server.py`.
+- Document `-f` and the `[server]` syntax/precedence rules in `README.md`, split Phase 4 in `TODO.md` into `4.1` and `4.2`, and bump version to `0.10.0`.
+
 ## 0.9.0 - 2026-12-03
 
 ### Features

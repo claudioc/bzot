@@ -1,6 +1,7 @@
 /**
  * Bzot - The useless HTTP server
- * lib/config.h: Runtime configuration struct and compile-time defaults.
+ * lib/config.h: Runtime configuration struct, compile-time defaults, and
+ *               strict INI configuration file parser ([server] section).
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>
  *
@@ -34,7 +35,7 @@ typedef enum {
 
 /*
  * Runtime configuration for bzot. Initialized from BZOT_DEFAULT_CONFIG and
- * overridden by CLI flags (and in the future, an optional config file).
+ * overridden by an optional config file and CLI flags.
  */
 typedef struct {
   int port;
@@ -71,5 +72,39 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .enable_precompressed = true,
     .log_mode = LOG_MODE_ANON,
 };
+
+#define CONFIG_MAX_FILE_BYTES (64 * 1024)
+#define CONFIG_MAX_LINE_LEN 4096
+#define CONFIG_MAX_SERVER_ID_LEN 128
+
+typedef struct config_doc config_doc_t;
+
+/*
+ * Safely opens and parses a bzot INI configuration file (O_NOFOLLOW |
+ * O_NONBLOCK | O_CLOEXEC, regular file up to CONFIG_MAX_FILE_BYTES). Resolves
+ * relative paths in the file against the directory containing file_path.
+ * Logs line-numbered diagnostics to stderr and returns NULL on failure.
+ */
+config_doc_t *config_load(const char *file_path);
+
+/*
+ * Parses an in-memory INI configuration buffer (len bytes) using base_dir
+ * (if non-NULL/non-empty) to resolve relative path keys and source_name in
+ * error messages. Caller must free the returned document with config_free().
+ */
+config_doc_t *config_parse(const char *buf,
+                           size_t len,
+                           const char *base_dir,
+                           const char *source_name);
+
+/*
+ * Applies parsed configuration keys from doc onto *cfg. Sets *auth_realm_set
+ * to true if auth_realm was present in doc. Any string pointers stored in
+ * *cfg remain valid until config_free(doc).
+ */
+void config_apply(const config_doc_t *doc, bzot_config_t *cfg, bool *auth_realm_set);
+
+/* Frees all memory associated with doc. Safe to call with NULL. */
+void config_free(config_doc_t *doc);
 
 #endif /* BZOT_CONFIG_H */

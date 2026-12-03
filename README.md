@@ -10,6 +10,7 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
   - [Contents](#contents)
   - [Why?](#why)
   - [Build and Run](#build-and-run)
+    - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
     - [Basic Authentication](#basic-authentication)
     - [Static Serving Behavior](#static-serving-behavior)
   - [Full-Text Search Engine](#full-text-search-engine)
@@ -81,10 +82,11 @@ mkcert -cert-file /tmp/bzot-cert.pem -key-file /tmp/bzot-key.pem localhost 127.0
 
 CLI options:
 
+- `-f <file>`: Load `[server]` settings from an INI configuration file (CLI flags override file values)
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.9.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.10.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -94,7 +96,7 @@ CLI options:
 - `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
 - `-S`: Enable the built-in in-memory full-text search endpoint (`/search`)
 - `-r <file>`: Load URL redirect and `410 Gone` rules from `<file>`
-- `-I`: Dry-run inspection for `-d <docroot>` and/or `-r <file>`, print stats, and exit without binding a socket
+- `-I`: Dry-run inspection for `-f <conf>`, `-d <docroot>`, and/or `-r <file>`, showing full resolved paths, checking accessibility, printing stats, and exiting without binding a socket
 - `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, or a URL path with optional `?query` for `-r`; requires `-I` and cannot be combined with both `-S` and `-r`)
 - `-Z`: Disable serving pre-compressed `.br` / `.gz` static files
 - `-L <mode>`: Access log mode: `anon` (default, `/24` IPv4 mask), `errors` (`4xx`/`5xx` only, `/24` mask), `none` (disable access logs), or `full` (raw peer IP)
@@ -102,6 +104,37 @@ CLI options:
 - `-h`: Show usage help
 
 Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
+
+### Configuration File (`bzot.conf`)
+
+`bzot` stays zero-config by default, or you can load settings from an explicit INI file with `-f <file>` (never auto-loaded implicitly):
+
+```ini
+# /etc/bzot/bzot.conf
+[server]
+bind          = 0.0.0.0
+port          = 443
+user          = www-data
+docroot       = /var/www/site
+server        = "bzot"
+tls_cert      = origin.pem
+tls_key       = origin.key
+auth_file     = htpasswd
+auth_realm    = "My #1 Private Blog"
+search        = true
+redirects     = /var/www/site/_redirects
+precompressed = true
+log           = anon
+```
+
+Syntax, paths, and precedence rules:
+
+- **Strict `[server]` INI syntax**: `[server]` is required; keys outside `[server]`, unknown sections, unknown keys, and duplicate keys fail fast with line-numbered errors. Supports `#` full-line and whitespace-preceded inline comments.
+- **Quoting & strict types**: Unquoted empty values (`key =`) are rejected; use `server = ""` to disable the `Server` header or `"..."` for literal values containing spaces or `#` (no backslash escapes). `search` and `precompressed` require strict `true` or `false`; `log` requires `anon`, `errors`, `none`, or `full`.
+- **Relative path resolution**: Any relative path inside `bzot.conf` (`docroot`, `tls_cert`, `tls_key`, `tls_client_ca`, `auth_file`, `redirects`) is resolved relative to the directory containing `bzot.conf`. Paths passed via CLI flags remain relative to the current working directory.
+- **CLI overrides**: Any CLI option overrides its matching `bzot.conf` key regardless of flag order (`-S` overrides `search = false` -> `true`; `-Z` overrides `precompressed = true` -> `false`). Cross-field checks (`tls_cert`+`tls_key`, `tls_client_ca`, `auth_realm`) run after merging `bzot.conf` with CLI flags.
+- **`-P` and `-I` interaction**: `-f` cannot be combined with `-P` (`bzot -P` only accepts `-A`). Run `./bzot -f /etc/bzot/bzot.conf -I` (optionally with `-t <input>`) to validate `bzot.conf` offline, print every resolved absolute path, verify every configured file is readable, and inspect the search index or `_redirects` rules.
+- **Security & reload**: Opened via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks rejected, `64 KiB` max size) before privilege drop (`-u`), hidden over HTTP (`404` for root `/bzot.conf` and the canonical `-f` path), and not reloaded on `SIGHUP` (though `SIGHUP` still reloads `search` and `redirects` configured by it).
 
 ### Basic Authentication
 
@@ -135,7 +168,7 @@ Security notes:
 - Supports `GET` and `HEAD` (`405 Method Not Allowed` for other methods).
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
-- Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects` and the canonical `-r` file (`404 Not Found`); `/.well-known/` is still served.
+- Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects`, root `/bzot.conf`, and the canonical `-r`/`-f` files (`404 Not Found`); `/.well-known/` is still served.
 - Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
 - Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: browsing-topics=()` on every response.
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
@@ -432,7 +465,7 @@ sudo systemctl status bzot
 journalctl -u bzot -f
 ```
 
-Add `-S` to `ExecStart` to enable `/search` and/or `-r /path/to/_redirects` to enable redirects, and run `sudo systemctl reload bzot` after deploying updates to trigger a zero-downtime `SIGHUP` reload of the search index and redirect rules.
+Add `-S` to `ExecStart` to enable `/search` and/or `-r /path/to/_redirects` to enable redirects, or pass `-f /etc/bzot/bzot.conf` instead of a long CLI flag list, and run `sudo systemctl reload bzot` after deploying updates to trigger a zero-downtime `SIGHUP` reload of the search index and redirect rules.
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 

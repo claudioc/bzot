@@ -51,10 +51,17 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [x] Harden `Makefile` (`-O2`, `_FORTIFY_SOURCE=2`, `-fstack-protector-strong`, PIE/RELRO on Linux, `-MMD -MP` header deps, `make asan`)
 
 ## Phase 4: Replace nginx (Config, Virtual Hosts, Basic Auth & Reverse Proxy)
-- [ ] Simple config file (`bzot.conf`, overridden by CLI flags) supporting multiple virtual hosts (`Host:` routing), static docroots, `301` redirects (e.g. `cica.li` -> `claudio.cica.li`), and path-prefix rules
+
+### Phase 4.1: Configuration File (`bzot.conf` `[server]` + CLI Overrides) (done)
+- [x] Opt-in `-f <file>` strict INI parser (`lib/config.h`, `lib/config.c`) covering all 14 `[server]` keys, literal `"..."` quoting, `O_NOFOLLOW` / `64 KiB` limits, relative path resolution against config dir, order-independent CLI overrides, `-I` resolved path inspection, and `404` HTTP hiding of `/bzot.conf` and canonical `-f` file
+
+### Phase 4.2: Virtual Hosts & SNI
+- [ ] Extend `bzot.conf` with multiple virtual host `[site <host>]` blocks (`Host:` routing, per-site `docroot`/`search`/`redirects`/`auth`, domain-level redirects e.g. `cica.li` -> `claudio.cica.li`, and path-prefix rules)
+- [ ] Optional SNI support in `lib/tls.c` (`SSL_CTX_set_tlsext_servername_callback`) if serving multiple unrelated domains with separate certificates
+
+### Other Phase 4 Items
 - [x] HTTP Basic Auth (`Authorization: Basic` Base64 decoding, constant-time credential check, `401 Unauthorized` + `WWW-Authenticate` header, `htpasswd` bcrypt compatibility, `bzot -P`)
 - [ ] Reverse proxy (`proxy_pass`): forward HTTP requests/bodies to local upstreams with `X-Forwarded-For` / `X-Forwarded-Proto` and stream responses back
-- [ ] Optional SNI support in `lib/tls.c` if serving multiple unrelated domains with separate certificates
 
 ## Phase 5: HTTP Enhancements (done)
 - [x] Conditional requests with weak `ETag` (`If-None-Match`): compute a weak ETag from `st_ino`, `st_size`, and `st_mtime` (e.g. `W/"<inode>-<size>-<mtime>"`, nginx-style, without hashing file contents) and return `304 Not Modified` on match

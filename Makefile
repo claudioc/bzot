@@ -41,12 +41,12 @@ ifeq ($(TLS),1)
 endif
 
 PROG := bzot
-SRCS := main.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c lib/redirects.c
+SRCS := main.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c lib/redirects.c lib/config.c
 OBJS := $(SRCS:.c=.o)
 DEPS := $(OBJS:.o=.d)
 
 UNIT_TEST := tests/test_unit
-UNIT_SRCS := tests/test_unit.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c lib/redirects.c
+UNIT_SRCS := tests/test_unit.c lib/net.c lib/http.c lib/tls.c lib/bcrypt.c lib/auth.c lib/search.c lib/redirects.c lib/config.c
 
 $(PROG): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

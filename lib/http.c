@@ -153,10 +153,11 @@ static bool has_root_escape(const char *req_path) {
 
 /*
  * Returns true if any path segment is a dotfile/dot-directory (".git", ".env",
- * ".htpasswd", ...), or if the first segment is "_redirects" (so redirect rule
- * files placed in docroot are never served over HTTP). The "." and ".." segments
- * are not hidden names (they are handled by has_root_escape() and realpath()).
- * A leading "/.well-known/" segment is allowed for ACME challenges, security.txt, etc.
+ * ".htpasswd", ...), or if the first segment is "_redirects" or "bzot.conf"
+ * (so config and rule files placed in docroot are never served over HTTP).
+ * The "." and ".." segments are not hidden names (they are handled by
+ * has_root_escape() and realpath()). A leading "/.well-known/" segment is
+ * allowed for ACME challenges, security.txt, etc.
  */
 static bool has_hidden_segment(const char *path) {
   const char *p = path;
@@ -182,7 +183,8 @@ static bool has_hidden_segment(const char *path) {
         return true;
       }
     }
-    if (first && len == 10 && memcmp(start, "_redirects", 10) == 0) {
+    if (first && ((len == 10 && memcmp(start, "_redirects", 10) == 0) ||
+                  (len == 9 && memcmp(start, "bzot.conf", 9) == 0))) {
       return true;
     }
     if (!is_dot_or_dotdot) {

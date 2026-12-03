@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.9.0")
+        self.assertEqual(headers["server"], "bzot/0.10.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -447,7 +447,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.9.0 (+tls)" if bzot_has_tls() else "bzot 0.9.0"
+        expected = "bzot 0.10.0 (+tls)" if bzot_has_tls() else "bzot 0.10.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -628,7 +628,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.9.0")
+        self.assertEqual(headers["server"], "bzot/0.10.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -914,7 +914,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.9.0")
+                self.assertEqual(headers.get("server"), "bzot/0.10.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
@@ -2348,6 +2348,256 @@ class BzotPrivacyLoggingIntegrationTest(unittest.TestCase):
         )
         self.assertNotEqual(bad_l.returncode, 0)
         self.assertIn("Invalid log mode", bad_l.stderr)
+
+
+class BzotConfigFileIntegrationTest(unittest.TestCase):
+    """End-to-end tests for -f bzot.conf [server] loading, CLI overrides, -I inspect, hiding, and SIGHUP."""
+
+    @staticmethod
+    def wait_listen(port: int, proc: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise RuntimeError(f"bzot exited early ({proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        proc.kill()
+        raise RuntimeError("Timed out waiting for bzot to listen")
+
+    @staticmethod
+    def send_raw(port: int, payload: bytes) -> bytes:
+        with socket.create_connection((HOST, port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    # Testing full [server] config loading, relative path resolution, hiding /bzot.conf and -f file, and SIGHUP.
+    def test_config_file_serving_hiding_and_sighup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "site")
+            os.makedirs(root)
+            with open(os.path.join(root, "index.html"), "wb") as f:
+                f.write(b"<html><head><title>ConfHome</title></head><body><p>AlphaConfToken</p></body></html>\n")
+            with open(os.path.join(root, "app.js"), "wb") as f:
+                f.write(b"console.log('plain');\n")
+            with open(os.path.join(root, "app.js.gz"), "wb") as f:
+                f.write(gzip.compress(b"console.log('plain');\n"))
+            with open(os.path.join(root, "bzot.conf"), "wb") as f:
+                f.write(b"[server]\nport = 8081\n")
+
+            rules_path = os.path.join(root, "rules.txt")
+            with open(rules_path, "w", encoding="utf-8") as f:
+                f.write("/legacy /new-target 301\n")
+
+            conf_path = os.path.join(root, "custom.conf")
+            port = find_free_port()
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {port}\n"
+                    f"docroot = .\n"
+                    f'server = "CustomConf/1"\n'
+                    f"search = true\n"
+                    f"redirects = rules.txt\n"
+                    f"precompressed = false\n"
+                    f"log = full\n"
+                )
+
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-f", conf_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+
+                # Static file + custom Server header + precompressed disabled (no Vary / Content-Encoding)
+                st, hdrs, body = parse_response(
+                    self.send_raw(port, b"GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n")
+                )
+                self.assertEqual(st, "HTTP/1.1 200 OK")
+                self.assertEqual(hdrs.get("server"), "CustomConf/1")
+                self.assertIsNone(hdrs.get("content-encoding"))
+                self.assertIsNone(hdrs.get("vary"))
+                self.assertEqual(body, b"console.log('plain');\n")
+
+                # Config-enabled /search works
+                st_s, _, body_s = parse_response(
+                    self.send_raw(port, b"GET /search?q=alphaconftoken HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(st_s, "HTTP/1.1 200 OK")
+                self.assertEqual(json.loads(body_s.decode("utf-8"))["total"], 1)
+
+                # Config-enabled relative redirects works
+                st_r, hdrs_r, _ = parse_response(
+                    self.send_raw(port, b"GET /legacy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(st_r, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs_r.get("location"), "/new-target")
+
+                # Both /bzot.conf and canonical -f custom.conf are hidden (404)
+                for hidden in [b"/bzot.conf", b"/custom.conf"]:
+                    st_h, _, _ = parse_response(
+                        self.send_raw(port, b"GET " + hidden + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    )
+                    self.assertEqual(st_h, "HTTP/1.1 404 Not Found")
+
+                # SIGHUP hot-reloads search + redirects configured in bzot.conf
+                with open(os.path.join(root, "new.html"), "wb") as f:
+                    f.write(b"<html><head><title>New</title></head><body><p>BetaConfReloaded</p></body></html>\n")
+                with open(rules_path, "w", encoding="utf-8") as f:
+                    f.write("/legacy /new-target-v2 302\n")
+                proc.send_signal(signal.SIGHUP)
+
+                deadline = time.monotonic() + 2.0
+                ok = False
+                while time.monotonic() < deadline:
+                    st_r2, hdrs_r2, _ = parse_response(
+                        self.send_raw(port, b"GET /legacy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    )
+                    _, _, body_s2 = parse_response(
+                        self.send_raw(port, b"GET /search?q=betaconfreloaded HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    )
+                    if st_r2 == "HTTP/1.1 302 Found" and json.loads(body_s2.decode("utf-8"))["total"] == 1:
+                        self.assertEqual(hdrs_r2.get("location"), "/new-target-v2")
+                        ok = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ok, "Timed out waiting for SIGHUP reload of config-defined search/redirects")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn(" 127.0.0.1 200 GET /app.js", out)
+
+    # Testing CLI flag precedence both before and after -f, plus -I resolved paths and error checks.
+    def test_config_cli_overrides_inspect_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            root = os.path.join(tmp_real, "site")
+            os.makedirs(root)
+            with open(os.path.join(root, "index.html"), "wb") as f:
+                f.write(b"<h1>Override</h1>\n")
+            with open(os.path.join(tmp_real, "rules.txt"), "w", encoding="utf-8") as f:
+                f.write("/go /dest 301\n")
+
+            conf_port = find_free_port()
+            cli_port = find_free_port()
+            conf_path = os.path.join(tmp_real, "bzot.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = {conf_port}\n"
+                    f"docroot = site\n"
+                    f'server = "FromConfig"\n'
+                    f"redirects = rules.txt\n"
+                    f"log = full\n"
+                )
+
+            # 1. Inspect (-f -I -t) prints full resolved paths for every relative path
+            ins = subprocess.run(
+                [BZOT_BIN, "-f", "bzot.conf", "-I", "-t", "/go"],
+                cwd=tmp_real,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins.returncode, 0, ins.stderr)
+            self.assertIn(f"Configuration inspection for {conf_path}:", ins.stdout)
+            self.assertIn(f"Docroot           : {root}", ins.stdout)
+            self.assertIn(f"Redirects         : {os.path.join(tmp_real, 'rules.txt')}", ins.stdout)
+            self.assertIn(f"Redirects inspection for {os.path.join(tmp_real, 'rules.txt')}:", ins.stdout)
+            self.assertIn('Test: "/go" -> 301 /dest (line 1)', ins.stdout)
+
+            # 2. CLI flags override bzot.conf regardless of whether passed before or after -f
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(cli_port), "-f", conf_path, "-s", "", "-L", "none", "-S"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(cli_port, proc)
+                st, hdrs, _ = parse_response(
+                    self.send_raw(cli_port, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(st, "HTTP/1.1 200 OK")
+                self.assertIsNone(hdrs.get("server"))
+
+                st_s, _, body_s = parse_response(
+                    self.send_raw(cli_port, b"GET /search?q=override HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(st_s, "HTTP/1.1 200 OK")
+                self.assertEqual(json.loads(body_s.decode("utf-8"))["total"], 1)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertNotIn(" GET ", out)
+
+            # 3. -I fails clearly when a configured relative file is inaccessible/missing
+            bad_rel_conf = os.path.join(tmp_real, "missing_ref.conf")
+            with open(bad_rel_conf, "w", encoding="utf-8") as f:
+                f.write("[server]\ndocroot = site\nauth_file = nonexistent.htpasswd\n")
+            bad_ins = subprocess.run(
+                [BZOT_BIN, "-f", bad_rel_conf, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(bad_ins.returncode, 0)
+            self.assertIn("auth_file", bad_ins.stderr)
+
+            # 4. -f and -P are incompatible
+            bad_fp = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-P", "alice"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(bad_fp.returncode, 0)
+            self.assertIn("-f", bad_fp.stderr)
+            self.assertIn("-P", bad_fp.stderr)
+
+            # 5. Cross-field validation after merge: auth_realm without auth_file fails, passes if -A supplied
+            realm_only_conf = os.path.join(tmp_real, "realm_only.conf")
+            with open(realm_only_conf, "w", encoding="utf-8") as f:
+                f.write('[server]\ndocroot = site\nauth_realm = "Members"\n')
+            bad_realm = subprocess.run(
+                [BZOT_BIN, "-f", realm_only_conf, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(bad_realm.returncode, 0)
+            self.assertIn("-A", bad_realm.stderr)
+
+            htpath = os.path.join(tmp_real, "htpasswd")
+            p_res = subprocess.run(
+                [BZOT_BIN, "-P", "alice", "-A", htpath],
+                input="pw123\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+            ok_realm = subprocess.run(
+                [BZOT_BIN, "-f", realm_only_conf, "-A", htpath, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ok_realm.returncode, 0, ok_realm.stderr)
+            self.assertIn('Auth file         :', ok_realm.stdout)
+            self.assertIn('(realm: "Members")', ok_realm.stdout)
 
 
 if __name__ == "__main__":

@@ -249,10 +249,11 @@ static bool drop_privileges(const char *username) {
 /* Prints command-line usage information to stderr. */
 static void print_usage(const char *prog) {
   fprintf(stderr,
-          "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
+          "Usage: %s [-f config_file] [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
           "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] [-Z] "
           "[-L anon|errors|none|full] [-v] [-h]\n"
+          "  -f file       Load [server] settings from INI config file (CLI flags override)\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
           "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
@@ -504,17 +505,153 @@ static void warn_if_search_shadowed(const char *docroot_real) {
   }
 }
 
+/* Returns human-readable name for log_mode_t. */
+static const char *log_mode_name(log_mode_t mode) {
+  switch (mode) {
+    case LOG_MODE_ANON:   return "anon";
+    case LOG_MODE_NONE:   return "none";
+    case LOG_MODE_ERRORS: return "errors";
+    case LOG_MODE_FULL:   return "full";
+  }
+  return "anon";
+}
+
+/*
+ * Resolves a configured file path via realpath() and checks regular-file
+ * readability for -I dry-run inspection. Prints a clear error if inaccessible.
+ */
+static bool inspect_resolve_file(const char *label,
+                                 const char *path,
+                                 char *out_real,
+                                 size_t out_size) {
+  if (realpath(path, out_real) == NULL || strlen(out_real) >= out_size) {
+    fprintf(stderr, "Invalid %s '%s': %s\n", label, path, strerror(errno));
+    return false;
+  }
+  struct stat st;
+  if (stat(out_real, &st) != 0) {
+    fprintf(stderr, "Cannot stat %s '%s': %s\n", label, out_real, strerror(errno));
+    return false;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    fprintf(stderr, "%s '%s' is not a regular file\n", label, out_real);
+    return false;
+  }
+  if (access(out_real, R_OK) != 0) {
+    fprintf(stderr, "%s '%s' is not readable: %s\n", label, out_real, strerror(errno));
+    return false;
+  }
+  return true;
+}
+
 /*
  * Runs `bzot -I` dry-run inspection mode without opening any network socket:
- * inspects the search index (when -S or no -r file is given) and/or the -r
- * redirects file, optionally running a one-shot search query or redirect URL
- * path test via `-t <input>`.
+ * validates and displays resolved config paths when -f is used, inspects the
+ * search index and/or -r redirects file, and runs an optional `-t <input>` test.
  */
-static int run_inspect_mode(const bzot_config_t *cfg, const char *test_input) {
-  bool inspect_search = cfg->enable_search || cfg->redirects_file == NULL;
-  bool inspect_redirects = cfg->redirects_file != NULL;
+static int run_inspect_mode(const bzot_config_t *cfg,
+                            const char *config_file,
+                            const char *config_real,
+                            const char *test_input) {
+  bool inspect_config = (config_file != NULL);
+  bool inspect_redirects = (cfg->redirects_file != NULL);
+  bool inspect_search = inspect_config
+                            ? (cfg->enable_search || (!inspect_redirects && test_input != NULL))
+                            : (cfg->enable_search || !inspect_redirects);
+
+  if (inspect_config) {
+    if (cfg->tls_cert != NULL && !tls_is_supported()) {
+      fprintf(stderr,
+              "TLS configured in '%s', but bzot was built without TLS support (TLS=0)\n",
+              config_file);
+      return EXIT_FAILURE;
+    }
+
+    char docroot_real[PATH_MAX];
+    if (realpath(cfg->docroot, docroot_real) == NULL) {
+      fprintf(stderr, "Invalid docroot '%s': %s\n", cfg->docroot, strerror(errno));
+      return EXIT_FAILURE;
+    }
+    struct stat root_st;
+    if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
+      fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
+      return EXIT_FAILURE;
+    }
+    if (access(docroot_real, R_OK | X_OK) != 0) {
+      fprintf(stderr, "Docroot '%s' is not accessible: %s\n", docroot_real, strerror(errno));
+      return EXIT_FAILURE;
+    }
+
+    char tls_cert_real[PATH_MAX] = "";
+    char tls_key_real[PATH_MAX] = "";
+    char tls_ca_real[PATH_MAX] = "";
+    char auth_real[PATH_MAX] = "";
+    char redir_real[PATH_MAX] = "";
+
+    if (cfg->tls_cert != NULL &&
+        !inspect_resolve_file("tls_cert", cfg->tls_cert, tls_cert_real, sizeof(tls_cert_real))) {
+      return EXIT_FAILURE;
+    }
+    if (cfg->tls_key != NULL &&
+        !inspect_resolve_file("tls_key", cfg->tls_key, tls_key_real, sizeof(tls_key_real))) {
+      return EXIT_FAILURE;
+    }
+    if (cfg->tls_client_ca != NULL &&
+        !inspect_resolve_file(
+            "tls_client_ca", cfg->tls_client_ca, tls_ca_real, sizeof(tls_ca_real))) {
+      return EXIT_FAILURE;
+    }
+    if (cfg->auth_file != NULL &&
+        !inspect_resolve_file("auth_file", cfg->auth_file, auth_real, sizeof(auth_real))) {
+      return EXIT_FAILURE;
+    }
+    if (cfg->redirects_file != NULL &&
+        !inspect_resolve_file(
+            "redirects file", cfg->redirects_file, redir_real, sizeof(redir_real))) {
+      return EXIT_FAILURE;
+    }
+
+    const char *conf_display =
+        (config_real != NULL && config_real[0] != '\0') ? config_real : config_file;
+    printf("Configuration inspection for %s:\n"
+           "  Listen            : %s:%d (%s)\n"
+           "  Docroot           : %s\n"
+           "  User              : %s\n"
+           "  Log mode          : %s\n"
+           "  Server header     : %s\n"
+           "  Precompressed     : %s\n"
+           "  Search (-S)       : %s\n"
+           "  Redirects         : %s\n",
+           conf_display,
+           cfg->bind_addr,
+           cfg->port,
+           (cfg->tls_cert != NULL) ? "https" : "http",
+           docroot_real,
+           (cfg->user != NULL) ? cfg->user : "(current)",
+           log_mode_name(cfg->log_mode),
+           (cfg->send_server_header && cfg->server_identity != NULL) ? cfg->server_identity
+                                                                    : "(disabled)",
+           cfg->enable_precompressed ? "enabled" : "disabled",
+           cfg->enable_search ? "enabled" : "disabled",
+           (cfg->redirects_file != NULL) ? redir_real : "(none)");
+    if (cfg->tls_cert != NULL) {
+      printf("  TLS cert          : %s\n"
+             "  TLS key           : %s\n",
+             tls_cert_real,
+             tls_key_real);
+    }
+    if (cfg->tls_client_ca != NULL) {
+      printf("  TLS client CA     : %s\n", tls_ca_real);
+    }
+    if (cfg->auth_file != NULL) {
+      printf("  Auth file         : %s (realm: \"%s\")\n", auth_real, cfg->auth_realm);
+    }
+  }
 
   if (inspect_search) {
+    if (inspect_config) {
+      putchar('\n');
+    }
     char docroot_real[PATH_MAX];
     if (realpath(cfg->docroot, docroot_real) == NULL) {
       fprintf(stderr, "Invalid docroot '%s': %s\n", cfg->docroot, strerror(errno));
@@ -600,7 +737,7 @@ static int run_inspect_mode(const bzot_config_t *cfg, const char *test_input) {
   }
 
   if (inspect_redirects) {
-    if (inspect_search) {
+    if (inspect_search || inspect_config) {
       putchar('\n');
     }
 
@@ -608,6 +745,11 @@ static int run_inspect_mode(const bzot_config_t *cfg, const char *test_input) {
     if (tbl == NULL) {
       return EXIT_FAILURE;
     }
+
+    char redir_real[PATH_MAX];
+    const char *redir_display = (realpath(cfg->redirects_file, redir_real) != NULL)
+                                    ? redir_real
+                                    : cfg->redirects_file;
 
     redirects_stats_t rst;
     redirects_get_stats(tbl, &rst);
@@ -617,7 +759,7 @@ static int run_inspect_mode(const bzot_config_t *cfg, const char *test_input) {
            "  Splat rules       : %zu\n"
            "  Gone (410) rules  : %zu\n"
            "  Load time         : %.2f ms\n",
-           cfg->redirects_file,
+           redir_display,
            rst.total_rules,
            rst.exact_rules,
            rst.splat_rules,
@@ -762,6 +904,7 @@ static void handle_connection(int sockfd,
                               const char *auth_realm,
                               const redirect_table_t *redirects,
                               const char *redirects_real,
+                              const char *config_real,
                               const search_index_t *search_idx,
                               bool allow_precompressed,
                               log_mode_t log_mode) {
@@ -892,8 +1035,11 @@ static void handle_connection(int sockfd,
       http_send_error(&conn, status, NULL, req.method == HTTP_METHOD_HEAD, server_header);
     }
   } else if (status == 200) {
-    if (redirects_real != NULL && redirects_real[0] != '\0' &&
-        strcmp(resolved_path, redirects_real) == 0) {
+    bool is_protected_file =
+        (redirects_real != NULL && redirects_real[0] != '\0' &&
+         strcmp(resolved_path, redirects_real) == 0) ||
+        (config_real != NULL && config_real[0] != '\0' && strcmp(resolved_path, config_real) == 0);
+    if (is_protected_file) {
       status = 404;
       http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
     } else {
@@ -910,14 +1056,33 @@ static void handle_connection(int sockfd,
 
 int main(int argc, char **argv) {
   bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
+  bzot_config_t cli_cfg = BZOT_DEFAULT_CONFIG;
+  const char *config_file = NULL;
   const char *passwd_user = NULL;
-  bool realm_set = false;
   bool inspect_mode = false;
   const char *inspect_test = NULL;
 
+  bool cli_set_port = false;
+  bool cli_set_docroot = false;
+  bool cli_set_bind = false;
+  bool cli_set_server = false;
+  bool cli_set_tls_cert = false;
+  bool cli_set_tls_key = false;
+  bool cli_set_tls_client_ca = false;
+  bool cli_set_auth_file = false;
+  bool cli_set_auth_realm = false;
+  bool cli_set_user = false;
+  bool cli_set_search = false;
+  bool cli_set_redirects = false;
+  bool cli_set_precompressed = false;
+  bool cli_set_log = false;
+
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Sr:It:ZL:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "f:p:d:b:s:c:k:a:A:R:P:u:Sr:It:ZL:vh")) != -1) {
     switch (opt) {
+      case 'f':
+        config_file = optarg;
+        break;
       case 'p': {
         char *end = NULL;
         long val = strtol(optarg, &end, 10);
@@ -925,19 +1090,22 @@ int main(int argc, char **argv) {
           fprintf(stderr, "Invalid port: %s\n", optarg);
           return EXIT_FAILURE;
         }
-        cfg.port = (int)val;
+        cli_cfg.port = (int)val;
+        cli_set_port = true;
         break;
       }
       case 'd':
-        cfg.docroot = optarg;
+        cli_cfg.docroot = optarg;
+        cli_set_docroot = true;
         break;
       case 'b':
-        cfg.bind_addr = optarg;
+        cli_cfg.bind_addr = optarg;
+        cli_set_bind = true;
         break;
       case 's':
         if (optarg[0] == '\0') {
-          cfg.send_server_header = false;
-          cfg.server_identity = NULL;
+          cli_cfg.send_server_header = false;
+          cli_cfg.server_identity = NULL;
         } else {
           size_t id_len = strlen(optarg);
           bool id_ok = id_len <= MAX_SERVER_ID_LEN;
@@ -951,37 +1119,45 @@ int main(int argc, char **argv) {
                     MAX_SERVER_ID_LEN);
             return EXIT_FAILURE;
           }
-          cfg.send_server_header = true;
-          cfg.server_identity = optarg;
+          cli_cfg.send_server_header = true;
+          cli_cfg.server_identity = optarg;
         }
+        cli_set_server = true;
         break;
       case 'c':
-        cfg.tls_cert = optarg;
+        cli_cfg.tls_cert = optarg;
+        cli_set_tls_cert = true;
         break;
       case 'k':
-        cfg.tls_key = optarg;
+        cli_cfg.tls_key = optarg;
+        cli_set_tls_key = true;
         break;
       case 'a':
-        cfg.tls_client_ca = optarg;
+        cli_cfg.tls_client_ca = optarg;
+        cli_set_tls_client_ca = true;
         break;
       case 'A':
-        cfg.auth_file = optarg;
+        cli_cfg.auth_file = optarg;
+        cli_set_auth_file = true;
         break;
       case 'R':
-        cfg.auth_realm = optarg;
-        realm_set = true;
+        cli_cfg.auth_realm = optarg;
+        cli_set_auth_realm = true;
         break;
       case 'P':
         passwd_user = optarg;
         break;
       case 'u':
-        cfg.user = optarg;
+        cli_cfg.user = optarg;
+        cli_set_user = true;
         break;
       case 'S':
-        cfg.enable_search = true;
+        cli_cfg.enable_search = true;
+        cli_set_search = true;
         break;
       case 'r':
-        cfg.redirects_file = optarg;
+        cli_cfg.redirects_file = optarg;
+        cli_set_redirects = true;
         break;
       case 'I':
         inspect_mode = true;
@@ -990,23 +1166,25 @@ int main(int argc, char **argv) {
         inspect_test = optarg;
         break;
       case 'Z':
-        cfg.enable_precompressed = false;
+        cli_cfg.enable_precompressed = false;
+        cli_set_precompressed = true;
         break;
       case 'L':
         if (strcmp(optarg, "anon") == 0) {
-          cfg.log_mode = LOG_MODE_ANON;
+          cli_cfg.log_mode = LOG_MODE_ANON;
         } else if (strcmp(optarg, "errors") == 0) {
-          cfg.log_mode = LOG_MODE_ERRORS;
+          cli_cfg.log_mode = LOG_MODE_ERRORS;
         } else if (strcmp(optarg, "none") == 0) {
-          cfg.log_mode = LOG_MODE_NONE;
+          cli_cfg.log_mode = LOG_MODE_NONE;
         } else if (strcmp(optarg, "full") == 0) {
-          cfg.log_mode = LOG_MODE_FULL;
+          cli_cfg.log_mode = LOG_MODE_FULL;
         } else {
           fprintf(stderr,
                   "Invalid log mode '%s': expected anon, errors, none, or full\n",
                   optarg);
           return EXIT_FAILURE;
         }
+        cli_set_log = true;
         break;
       case 'v':
         printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
@@ -1020,49 +1198,123 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (inspect_test != NULL && !inspect_mode) {
-    fprintf(stderr, "-t <input> requires -I\n");
-    return EXIT_FAILURE;
-  }
-  if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL) {
-    fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
+  if (config_file != NULL && passwd_user != NULL) {
+    fprintf(stderr, "-f and -P cannot be used together\n");
     return EXIT_FAILURE;
   }
   if (inspect_mode && passwd_user != NULL) {
     fprintf(stderr, "-I and -P cannot be used together\n");
     return EXIT_FAILURE;
   }
+  if (inspect_test != NULL && !inspect_mode) {
+    fprintf(stderr, "-t <input> requires -I\n");
+    return EXIT_FAILURE;
+  }
 
   if (passwd_user != NULL) {
-    return run_passwd_mode(passwd_user, cfg.auth_file);
+    return run_passwd_mode(passwd_user, cli_cfg.auth_file);
   }
-  if (inspect_mode) {
-    return run_inspect_mode(&cfg, inspect_test);
+
+  config_doc_t *conf_doc = NULL;
+  char config_real[PATH_MAX] = "";
+  bool conf_realm_set = false;
+  if (config_file != NULL) {
+    conf_doc = config_load(config_file);
+    if (conf_doc == NULL) {
+      return EXIT_FAILURE;
+    }
+    if (realpath(config_file, config_real) == NULL) {
+      config_real[0] = '\0';
+    }
+    config_apply(conf_doc, &cfg, &conf_realm_set);
   }
+
+  /* CLI flags always take precedence over bzot.conf values regardless of argument order. */
+  if (cli_set_port) {
+    cfg.port = cli_cfg.port;
+  }
+  if (cli_set_docroot) {
+    cfg.docroot = cli_cfg.docroot;
+  }
+  if (cli_set_bind) {
+    cfg.bind_addr = cli_cfg.bind_addr;
+  }
+  if (cli_set_server) {
+    cfg.send_server_header = cli_cfg.send_server_header;
+    cfg.server_identity = cli_cfg.server_identity;
+  }
+  if (cli_set_tls_cert) {
+    cfg.tls_cert = cli_cfg.tls_cert;
+  }
+  if (cli_set_tls_key) {
+    cfg.tls_key = cli_cfg.tls_key;
+  }
+  if (cli_set_tls_client_ca) {
+    cfg.tls_client_ca = cli_cfg.tls_client_ca;
+  }
+  if (cli_set_auth_file) {
+    cfg.auth_file = cli_cfg.auth_file;
+  }
+  if (cli_set_auth_realm) {
+    cfg.auth_realm = cli_cfg.auth_realm;
+  }
+  if (cli_set_user) {
+    cfg.user = cli_cfg.user;
+  }
+  if (cli_set_search) {
+    cfg.enable_search = cli_cfg.enable_search;
+  }
+  if (cli_set_redirects) {
+    cfg.redirects_file = cli_cfg.redirects_file;
+  }
+  if (cli_set_precompressed) {
+    cfg.enable_precompressed = cli_cfg.enable_precompressed;
+  }
+  if (cli_set_log) {
+    cfg.log_mode = cli_cfg.log_mode;
+  }
+
+  bool realm_set = conf_realm_set || cli_set_auth_realm;
 
   if ((cfg.tls_cert != NULL) != (cfg.tls_key != NULL)) {
     fprintf(stderr, "Both -c <cert.pem> and -k <key.pem> must be provided to enable TLS\n");
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
   if (cfg.tls_client_ca != NULL && cfg.tls_cert == NULL) {
     fprintf(stderr, "-a <client_ca.pem> requires TLS (-c and -k)\n");
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
   if (realm_set && cfg.auth_file == NULL) {
     fprintf(stderr, "-R <realm> requires -A <auth_file>\n");
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
   if (cfg.auth_file != NULL && !auth_validate_realm(cfg.auth_realm)) {
     fprintf(stderr,
             "Invalid realm: must be 1..%d printable ASCII chars without '\"' or '\\\\'\n",
             AUTH_MAX_REALM_LEN);
+    config_free(conf_doc);
     return EXIT_FAILURE;
+  }
+  if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL) {
+    fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
+    config_free(conf_doc);
+    return EXIT_FAILURE;
+  }
+
+  if (inspect_mode) {
+    int rc = run_inspect_mode(&cfg, config_file, config_real, inspect_test);
+    config_free(conf_doc);
+    return rc;
   }
 
   /* Never serve requests as root: a single bug would then mean full system compromise */
   if (geteuid() == 0 && cfg.user == NULL) {
     fprintf(stderr,
             "Refusing to run as root: pass -u <user> to drop privileges after binding\n");
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1071,11 +1323,13 @@ int main(int argc, char **argv) {
   char docroot_real[PATH_MAX];
   if (realpath(cfg.docroot, docroot_real) == NULL) {
     fprintf(stderr, "Invalid docroot '%s': %s\n", cfg.docroot, strerror(errno));
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
   struct stat root_st;
   if (stat(docroot_real, &root_st) != 0 || !S_ISDIR(root_st.st_mode)) {
     fprintf(stderr, "Docroot '%s' is not a directory\n", docroot_real);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1087,6 +1341,7 @@ int main(int argc, char **argv) {
   if (cfg.tls_cert != NULL) {
     tls_ctx = tls_init(cfg.tls_cert, cfg.tls_key, cfg.tls_client_ca);
     if (tls_ctx == NULL) {
+      config_free(conf_doc);
       return EXIT_FAILURE;
     }
   }
@@ -1096,6 +1351,7 @@ int main(int argc, char **argv) {
     auth_store = auth_load(cfg.auth_file);
     if (auth_store == NULL) {
       tls_shutdown(tls_ctx);
+      config_free(conf_doc);
       return EXIT_FAILURE;
     }
   }
@@ -1104,6 +1360,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Failed to setup signal handlers: %s\n", strerror(errno));
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1112,6 +1369,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1131,6 +1389,7 @@ int main(int argc, char **argv) {
     close(server_sockfd);
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1139,6 +1398,7 @@ int main(int argc, char **argv) {
     close(server_sockfd);
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1147,6 +1407,7 @@ int main(int argc, char **argv) {
     close(server_sockfd);
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1155,6 +1416,7 @@ int main(int argc, char **argv) {
     close(server_sockfd);
     auth_free(auth_store);
     tls_shutdown(tls_ctx);
+    config_free(conf_doc);
     return EXIT_FAILURE;
   }
 
@@ -1166,6 +1428,7 @@ int main(int argc, char **argv) {
       close(server_sockfd);
       auth_free(auth_store);
       tls_shutdown(tls_ctx);
+      config_free(conf_doc);
       return EXIT_FAILURE;
     }
     warn_if_search_shadowed(docroot_real);
@@ -1185,6 +1448,7 @@ int main(int argc, char **argv) {
       close(server_sockfd);
       auth_free(auth_store);
       tls_shutdown(tls_ctx);
+      config_free(conf_doc);
       return EXIT_FAILURE;
     }
     if (realpath(cfg.redirects_file, redirects_real) == NULL) {
@@ -1343,6 +1607,7 @@ int main(int argc, char **argv) {
                         cfg.auth_realm,
                         redirects,
                         redirects_real,
+                        config_real,
                         search_idx,
                         cfg.enable_precompressed,
                         cfg.log_mode);
@@ -1362,6 +1627,7 @@ int main(int argc, char **argv) {
                       cfg.auth_realm,
                       redirects,
                       redirects_real,
+                      config_real,
                       search_idx,
                       cfg.enable_precompressed,
                       cfg.log_mode);
@@ -1373,6 +1639,7 @@ int main(int argc, char **argv) {
   search_free(search_idx);
   auth_free(auth_store);
   tls_shutdown(tls_ctx);
+  config_free(conf_doc);
   puts("bzot shutting down.");
   return EXIT_SUCCESS;
 }
