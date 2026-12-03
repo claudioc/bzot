@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/http.h: Public API for HTTP/1.1 parsing, path resolution, and static file serving.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

@@ -13,7 +13,7 @@
 - Any change to user-facing functionality (build steps, CLI flags, how to run tests, new features, etc.) must be documented in the repository's `README.md`, in English.
 - Every non-trivial function in code must have a concise comment (in English) explaining its purpose and any non-obvious behavior.
 - **Git workflow**: Always assume the git working tree/index is clean when starting new work. Handle feature branch creation/switching as needed, but never run `git commit`, `git merge`, or `git push` (the user manages those).
-- **File headers**: New source, header, and test files must use the header tagline `Bzot - The HTTP Server that searches`.
+- **File headers**: New source, header, and test files must use the header tagline `Bzot - Built with Zero Overhead & Tracking`.
 
 ## Architecture and DRY
 - **Module ownership first**: Before creating a new `lib/*.{h,c}` file, check whether an existing module already owns that domain (`config` for settings and CLI/file validators, `fs` for safe bounded file I/O, `http` for URL/header/response primitives) and extend it instead of adding a parallel file.

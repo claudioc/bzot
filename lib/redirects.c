@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/redirects.c: Parser, strict validator, and matcher for Netlify-style
  *                  _redirects rules with trailing splats, 410 Gone, and
  *                  per-rule preserve/drop query behavior.

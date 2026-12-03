@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/fs.h: Safe bounded regular-file reader (O_NOFOLLOW, FIFO-safe).
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/config.c: Strict fail-fast INI configuration parser for bzot [server]
  *               and [site <host>] settings.
  *

@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/bcrypt.c: Pure-C EksBlowfish bcrypt implementation compatible with
  *               OpenBSD crypt_blowfish, Apache htpasswd -B, and nginx.
  *

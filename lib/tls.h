@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/tls.h: Minimal opaque TLS interface isolating OpenSSL from the rest of bzot.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

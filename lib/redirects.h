@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/redirects.h: Offline _redirects file parser, rule validator, and
  *                  first-match-wins URL redirect / 410 Gone matcher.
  *

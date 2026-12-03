@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/net.c: Implementation of POSIX socket options, I/O timeouts, and transport I/O.
  *
  * Copyright (C) 2018-2026, Claudio Cicali <claudio.cicali@gmail.com>

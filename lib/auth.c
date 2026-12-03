@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/auth.c: HTTP Basic Authentication htpasswd parser/writer, strict Base64
  *             decoder, and constant-time credential verification.
  *

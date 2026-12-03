@@ -16,7 +16,7 @@ All notable changes to `bzot` are documented in this file.
 
 ### Tests & Documentation
 - Added C unit tests (`config_normalize_host`, `http_is_valid_http_url`, `http_build_domain_redirect`, `[site]` parsing/aliases/redirects and validation failures) in `tests/test_unit.c`, plus `BzotVhostsIntegrationTest` (HTTP routing, per-site auth/search/redirects, domain redirects, `421` enforcement, access logs, `-I -t <url>`, `SIGHUP` multi-site reload, SNI multi-cert/per-site mTLS/mismatch rejection, and shared `[server]` TLS) in `tests/test_server.py`.
-- Documented Virtual Hosts, domain-level redirects, SNI, and vhost access log format in `README.md`, marked Phase 4.2 done in `TODO.md`, and promoted version to `1.0.0` (first stable release).
+- Documented Virtual Hosts, domain-level redirects, SNI, and vhost access log format in `README.md`, updated the project tagline/backronym to `"Bzot - Built with Zero Overhead & Tracking"` across `README.md`, `AGENTS.md`, and source/header/test file headers, marked Phase 4.2 done in `TODO.md`, and promoted version to `1.0.0` (first stable release).
 
 ## 0.10.0 - 2026-12-03
 

@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * main.c: Entry point, CLI option parsing, signal setup, privilege dropping,
  *         and TCP/TLS accept/fork loop.
  *

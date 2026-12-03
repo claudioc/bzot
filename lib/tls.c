@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/tls.c: OpenSSL-backed TLS & SNI implementation encapsulated behind lib/tls.h.
  *            When compiled without BZOT_USE_TLS (make TLS=0), compiles no-op
  *            stubs with zero OpenSSL headers or library dependencies.

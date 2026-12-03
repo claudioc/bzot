@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/config.h: Runtime configuration struct, compile-time defaults, and
  *               strict INI configuration file parser ([server] & [site]).
  *

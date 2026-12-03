@@ -1,5 +1,5 @@
 /**
- * Bzot - The HTTP Server that searches
+ * Bzot - Built with Zero Overhead & Tracking
  * lib/bcrypt.h: Self-contained OpenBSD-compatible EksBlowfish bcrypt hashing
  *               and verification ($2y$, $2b$, $2a$) for htpasswd files.
  *
