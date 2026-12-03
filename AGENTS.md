@@ -13,3 +13,9 @@
 - Any change to user-facing functionality (build steps, CLI flags, how to run tests, new features, etc.) must be documented in the repository's `README.md`, in English.
 - Every non-trivial function in code must have a concise comment (in English) explaining its purpose and any non-obvious behavior.
 - **Git workflow**: Always assume the git working tree/index is clean when starting new work. Handle feature branch creation/switching as needed, but never run `git commit`, `git merge`, or `git push` (the user manages those).
+- **File headers**: New source, header, and test files must use the header tagline `Bzot - The HTTP Server that searches`.
+
+## Architecture and DRY
+- **Module ownership first**: Before creating a new `lib/*.{h,c}` file, check whether an existing module already owns that domain (`config` for settings and CLI/file validators, `fs` for safe bounded file I/O, `http` for URL/header/response primitives) and extend it instead of adding a parallel file.
+- **Promote on second use**: Never copy a `static` helper from another `.c` file (or write `matches lib/foo.c` comments). When two modules need the same validation, security check, file I/O, or URL/header helper, export and share it from the owning module.
+- **Pre-completion DRY pass**: Before wrapping up a feature or bumping the version, review the diff for duplicated CLI vs. config validation, repeated resource teardown (prefer a single `cleanup:` path), and duplicated parsing/formatting loops across `main.c` and `lib/*`.
