@@ -337,6 +337,18 @@ To run the C unit tests under AddressSanitizer and UndefinedBehaviorSanitizer (c
 make asan
 ```
 
+To run the HTTP performance benchmarks ([`tests/bench.py`](tests/bench.py)), which auto-detect `oha`, `wrk`, or `ab` (or fall back to a built-in threaded Python client) against a deterministic 200-page blog corpus with static files, redirects, `410 Gone`, and `/search` queries:
+
+```sh
+# Default HTTP benchmark suite (5s per scenario, concurrency 16, plus scaling sweep)
+make bench
+
+# Customize duration, concurrency, corpus directory, or save JSON baseline
+python3 tests/bench.py --duration 10 --concurrency 32 --corpus /path/to/site --json baseline.json
+```
+
+Note: because `bzot` forks per connection, benchmarks run on Linux reflect VPS production `req/s` much more closely than macOS (`fork()` on macOS is substantially slower).
+
 ## Running as a Service (Ubuntu / systemd + Cloudflare)
 
 `bzot` intentionally runs in the foreground and logs to `stdout`/`stderr`. On Ubuntu or other `systemd`-based Linux servers, let `systemd` run it in the background, restart it on failure, and capture logs in `journald`.

@@ -63,7 +63,7 @@ $(UNIT_TEST): $(UNIT_SRCS)
 PREFIX ?= /usr/local
 BINDIR := $(PREFIX)/bin
 
-.PHONY: install uninstall test asan clean
+.PHONY: install uninstall test asan bench clean
 
 install: $(PROG)
 	install -d $(DESTDIR)$(BINDIR)
@@ -83,6 +83,10 @@ test: $(PROG) $(UNIT_TEST)
 asan:
 	$(CC) -Wall -Wextra -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -I. $(if $(filter 1,$(TLS)),-DBZOT_USE_TLS $(OPENSSL_CFLAGS)) -o $(UNIT_TEST) $(UNIT_SRCS) $(OPENSSL_LDFLAGS) -lm
 	./$(UNIT_TEST)
+
+# Run HTTP performance benchmarks (customize via BENCH_ARGS="...")
+bench: $(PROG)
+	python3 tests/bench.py $(BENCH_ARGS)
 
 clean:
 	rm -f $(PROG) $(OBJS) $(DEPS) $(UNIT_TEST) tests/test_unit.d
