@@ -1,5 +1,10 @@
 # BZOT - Built with Zero Overhead & Tracking
 
+[![CI](https://github.com/claudioc/bzot/actions/workflows/ci.yml/badge.svg)](https://github.com/claudioc/bzot/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/github/license/claudioc/bzot)](LICENSE)
+![Language](https://img.shields.io/github/languages/top/claudioc/bzot)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue)
+
 A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or a megabyte of dependencies onto a VPS.
 
 It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, `_redirects` / `410 Gone` rules (`-r`), and an opt-in in-memory full-text search engine (`-S`), both hot-reloadable with `SIGHUP`.

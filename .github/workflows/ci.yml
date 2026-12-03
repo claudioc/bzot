@@ -1,0 +1,49 @@
+# Bzot - Built with Zero Overhead & Tracking
+# Continuous Integration workflow: builds and tests TLS=1, TLS=0, and ASan/UBSan on Linux and macOS.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL development headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! pkg-config --exists openssl; then
+            sudo apt-get update
+            sudo apt-get install -y libssl-dev pkg-config
+          fi
+
+      - name: Install OpenSSL development headers (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if [ ! -d "$(brew --prefix openssl@3 2>/dev/null)/include" ]; then
+            brew install openssl@3
+          fi
+
+      - name: Build and test (TLS=1)
+        run: make clean && make test
+
+      - name: Build and test (TLS=0)
+        run: make clean && make TLS=0 test
+
+      - name: Run unit tests with ASan and UBSan
+        run: make clean && make asan
