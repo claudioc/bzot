@@ -248,7 +248,7 @@ static void print_usage(const char *prog) {
   fprintf(stderr,
           "Usage: %s [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
-          "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] "
+          "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] [-Z] "
           "[-v] [-h]\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
@@ -268,6 +268,7 @@ static void print_usage(const char *prog) {
           "  -I            Dry-run inspection for -d docroot and/or -r file, print stats,\n"
           "                and exit without binding a socket\n"
           "  -t input      Run a one-shot test during -I (search query, or URL path with -r)\n"
+          "  -Z            Disable serving pre-compressed .br/.gz static files\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -709,7 +710,8 @@ static void handle_connection(int sockfd,
                               const char *auth_realm,
                               const redirect_table_t *redirects,
                               const char *redirects_real,
-                              const search_index_t *search_idx) {
+                              const search_index_t *search_idx,
+                              bool allow_precompressed) {
   net_set_timeouts(sockfd, IO_TIMEOUT_SEC);
   set_deadline(REQUEST_DEADLINE_SEC);
 
@@ -842,7 +844,8 @@ static void handle_connection(int sockfd,
       status = 404;
       http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
     } else {
-      status = http_serve_file(&conn, resolved_path, &req, server_header, auth_store != NULL);
+      status = http_serve_file(
+          &conn, resolved_path, &req, server_header, auth_store != NULL, allow_precompressed);
     }
   } else {
     http_send_error(&conn, status, docroot_real, req.method == HTTP_METHOD_HEAD, server_header);
@@ -860,7 +863,7 @@ int main(int argc, char **argv) {
   const char *inspect_test = NULL;
 
   int opt;
-  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Sr:It:vh")) != -1) {
+  while ((opt = getopt(argc, argv, "p:d:b:s:c:k:a:A:R:P:u:Sr:It:Zvh")) != -1) {
     switch (opt) {
       case 'p': {
         char *end = NULL;
@@ -932,6 +935,9 @@ int main(int argc, char **argv) {
         break;
       case 't':
         inspect_test = optarg;
+        break;
+      case 'Z':
+        cfg.enable_precompressed = false;
         break;
       case 'v':
         printf("bzot %s%s\n", BZOT_VERSION, tls_is_supported() ? " (+tls)" : "");
@@ -1265,7 +1271,8 @@ int main(int argc, char **argv) {
                         cfg.auth_realm,
                         redirects,
                         redirects_real,
-                        search_idx);
+                        search_idx,
+                        cfg.enable_precompressed);
       _exit(0);
     } else {
       active_workers++;
@@ -1282,7 +1289,8 @@ int main(int argc, char **argv) {
                       cfg.auth_realm,
                       redirects,
                       redirects_real,
-                      search_idx);
+                      search_idx,
+                      cfg.enable_precompressed);
 #endif
   }
 

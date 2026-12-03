@@ -56,10 +56,10 @@ Roadmap to use `bzot` as a minimal HTTPS server.
 - [ ] Reverse proxy (`proxy_pass`): forward HTTP requests/bodies to local upstreams with `X-Forwarded-For` / `X-Forwarded-Proto` and stream responses back
 - [ ] Optional SNI support in `lib/tls.c` if serving multiple unrelated domains with separate certificates
 
-## Phase 5: HTTP Enhancements
-- [ ] Conditional requests with weak `ETag` (`If-None-Match`): compute a weak ETag from `st_ino`, `st_size`, and `st_mtime` (e.g. `W/"<inode>-<size>-<mtime>"`, nginx-style, without hashing file contents) and return `304 Not Modified` on match
-- [ ] HTTP Range requests (`206 Partial Content`): advertise `Accept-Ranges: bytes` and support single-range `Range: bytes=start-end` using `lseek`/`fseeko` + `Content-Range` (plus `416 Range Not Satisfiable`) for audio/video scrubbing (Safari/mobile) and resumable downloads
-- [ ] Pre-compressed static assets (`.br` / `.gz` on disk, zero dependencies): when `Accept-Encoding` includes `br` or `gzip` and `<file>.br` or `<file>.gz` exists on disk, serve the pre-compressed file directly with `Content-Encoding` and `Vary: Accept-Encoding` while keeping the original `Content-Type`
+## Phase 5: HTTP Enhancements (done)
+- [x] Conditional requests with weak `ETag` (`If-None-Match`): compute a weak ETag from `st_ino`, `st_size`, and `st_mtime` (e.g. `W/"<inode>-<size>-<mtime>"`, nginx-style, without hashing file contents) and return `304 Not Modified` on match
+- [x] HTTP Range requests (`206 Partial Content`): advertise `Accept-Ranges: bytes` and support single-range `Range: bytes=start-end` using `lseek`/`fseeko` + `Content-Range` (plus `416 Range Not Satisfiable`) for audio/video scrubbing (Safari/mobile) and resumable downloads
+- [x] Pre-compressed static assets (`.br` / `.gz` on disk, zero dependencies): when `Accept-Encoding` includes `br` or `gzip` and `<file>.br` or `<file>.gz` exists on disk, serve the pre-compressed file directly with `Content-Encoding` and `Vary: Accept-Encoding` while keeping the original `Content-Type`
 
 ## Phase 6: Search Engine (done)
 

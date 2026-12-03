@@ -25,12 +25,20 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <time.h>
 
 #define HTTP_MAX_PATH 2048
 #define HTTP_MAX_DATE 128
 #define HTTP_MAX_HOST 256
 #define HTTP_MAX_AUTH 1024
+#define HTTP_MAX_ETAG 96
+#define HTTP_MAX_IF_NONE_MATCH 512
+#define HTTP_MAX_RANGE 128
+#define HTTP_MAX_ACCEPT_ENCODING 256
+
+#define HTTP_AE_GZIP (1u << 0)
+#define HTTP_AE_BR (1u << 1)
 
 /*
  * Worst-case size of a redirect Location built by http_build_location():
@@ -45,12 +53,28 @@ typedef enum {
   HTTP_METHOD_OTHER
 } http_method_t;
 
+typedef enum {
+  HTTP_ENC_IDENTITY = 0,
+  HTTP_ENC_GZIP = 1,
+  HTTP_ENC_BR = 2
+} http_encoding_t;
+
+typedef enum {
+  HTTP_RANGE_NONE = 0,
+  HTTP_RANGE_OK = 1,
+  HTTP_RANGE_UNSATISFIABLE = -1
+} http_range_result_t;
+
 typedef struct {
   http_method_t method;
   char path[HTTP_MAX_PATH];
   char query[HTTP_MAX_PATH]; /* raw (still percent-encoded) query, without '?' */
   char host[HTTP_MAX_HOST];
   char if_modified_since[HTTP_MAX_DATE];
+  char if_none_match[HTTP_MAX_IF_NONE_MATCH];
+  char range[HTTP_MAX_RANGE];
+  char if_range[HTTP_MAX_DATE];
+  char accept_encoding[HTTP_MAX_ACCEPT_ENCODING];
   char authorization[HTTP_MAX_AUTH];
 } http_request_t;
 
@@ -77,6 +101,42 @@ bool http_format_date(time_t t, char *buf, size_t buf_size);
 
 /* Parses an HTTP IMF-fixdate (GMT) string into a UNIX timestamp. */
 bool http_parse_date(const char *date_str, time_t *out);
+
+/*
+ * Formats a weak ETag (`W/"<ino>-<size>-<mtime>[-br|-gz]"`) from file metadata
+ * without reading file contents. Distinct suffixes ensure identity and
+ * compressed representations never share the same validator.
+ */
+bool http_format_etag(uint64_t ino,
+                      uint64_t size,
+                      int64_t mtime,
+                      http_encoding_t enc,
+                      char *out,
+                      size_t out_size);
+
+/*
+ * Evaluates an If-None-Match header against etag using RFC 9110 weak entity-tag
+ * comparison (`*` or comma-separated list of weak/strong tags).
+ */
+bool http_if_none_match(const char *header, const char *etag);
+
+/*
+ * Parses an Accept-Encoding header and returns a bitmask of HTTP_AE_BR /
+ * HTTP_AE_GZIP, respecting exact token boundaries and `q=0` exclusions.
+ */
+unsigned int http_parse_accept_encoding(const char *header);
+
+/*
+ * Parses a single-range `Range: bytes=...` header against file_size.
+ * Returns HTTP_RANGE_OK with inclusive [*out_start, *out_end],
+ * HTTP_RANGE_UNSATISFIABLE (416) when a valid single range falls outside the
+ * resource or has start > end / suffix == 0 / file_size <= 0, or HTTP_RANGE_NONE
+ * to ignore multi-range or syntactically invalid headers (serve 200 OK).
+ */
+http_range_result_t http_parse_range(const char *header,
+                                     int64_t file_size,
+                                     int64_t *out_start,
+                                     int64_t *out_end);
 
 /*
  * Safely resolves req_path under canonical docroot_real.
@@ -144,18 +204,22 @@ void http_send_redirect(net_conn_t *conn,
                         bool is_private);
 
 /*
- * Serves a resolved regular file over conn, handling If-Modified-Since (304),
- * HEAD requests (headers only), and chunked streaming for GET requests.
+ * Serves a resolved regular file over conn, handling pre-compressed .br/.gz
+ * variants (when allow_precompressed is true, file is not already compressed,
+ * compressed mtime >= original mtime, and no Range is requested), conditional
+ * If-None-Match / If-Modified-Since (304), single-range GET + If-Range
+ * (206 / 416), HEAD requests (headers only), and chunked streaming.
  * When is_private is true, emits Cache-Control: private, no-store so shared
  * caches/CDNs do not store authenticated content.
  * Includes a Server header when server_header is non-NULL.
- * Returns the HTTP status code sent (200, 304, 403, or 404).
+ * Returns the HTTP status code sent (200, 206, 304, 403, 404, 416, or 500).
  */
 int http_serve_file(net_conn_t *conn,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header,
-                    bool is_private);
+                    bool is_private,
+                    bool allow_precompressed);
 
 /*
  * Extracts and decodes the first occurrence of query parameter `key` from a

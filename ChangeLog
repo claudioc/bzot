@@ -2,6 +2,21 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 0.8.0 - 2026-12-03
+
+### Features
+- **Weak `ETag` & `If-None-Match` (`304 Not Modified`)**: Computes nginx-style weak entity-tags (`W/"<ino>-<size>-<mtime>"`, plus `-br`/`-gz` suffixes for pre-compressed variants) from `stat` metadata without hashing file contents. Supports `*` and comma-separated lists of weak/strong tags in `If-None-Match`, honoring RFC 9110 precedence over `If-Modified-Since`.
+- **HTTP Range Requests (`206 Partial Content`, `416 Range Not Satisfiable`) & `If-Range`**: Advertises `Accept-Ranges: bytes` on uncompressed files and serves single-range `GET` requests (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`) via `lseek()` + bounded chunked streaming, validating `If-Range` timestamps and falling back cleanly to `200 OK` on multi-range or `HEAD` requests. Adds media MIME types (`.mp4`, `.webm`, `.mp3`, `.ogg`, `.m4a`, `.wav`, `.avif`).
+- **Pre-Compressed Static Assets (`.br` / `.gz`, Opt-Out `-Z`)**: Automatically negotiates `Accept-Encoding` (`br` preferred over `gzip`, honoring `q=0` exclusions) to serve `<file>.br` or `<file>.gz` with original `Content-Type`, `Content-Encoding`, and `Vary: Accept-Encoding`. Passes `-Z` to disable pre-compressed serving.
+
+### Security & Hardening
+- Skips symlinked `.br`/`.gz` companions (`O_NOFOLLOW`) and skips stale compressed files whose `mtime` is older than the uncompressed source file.
+- Bypasses pre-compressed companions on `Range:` requests so byte offsets always target the canonical uncompressed file, avoids double-encoding direct `.br`/`.gz` requests, and preserves `Cache-Control: private, no-store` on `206`/`304`/`416` when `-A` Basic Auth is enabled.
+
+### Tests & Documentation
+- Add C unit tests in `tests/test_unit.c` (`http_format_etag`, `http_if_none_match`, `http_parse_accept_encoding`, `http_parse_range`, header parsing, media MIME types) verified under `make asan`, plus end-to-end tests in `tests/test_server.py`.
+- Document weak `ETag`, `Range`/`If-Range`, pre-compressed `.br`/`.gz` freshness behavior, and `-Z` in `README.md`, and update `TODO.md`.
+
 ## 0.7.0 - 2026-12-03
 
 ### Features

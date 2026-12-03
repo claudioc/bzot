@@ -6,23 +6,23 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
 
 ## Contents
 
-- [Why?](#why)
-- [Build and Run](#build-and-run)
-  - [Basic Authentication](#basic-authentication)
-  - [Static Serving Behavior](#static-serving-behavior)
-- [Full-Text Search Engine](#full-text-search-engine)
-  - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
-  - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
-  - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
-  - [Algorithm and Design Approach](#algorithm-and-design-approach)
-- [Redirects (`_redirects`)](#redirects-_redirects)
-  - [Rule Format & Strict Validation](#rule-format--strict-validation)
-  - [Request Precedence, Caching, Hiding & Reload](#request-precedence-caching-hiding--reload)
-- [Running Tests](#running-tests)
-- [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
-- [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
-- [Goals](#goals)
-- [Status](#status)
+- [BZOT – a http server that can search](#bzot--a-http-server-that-can-search)
+  - [Contents](#contents)
+  - [Why?](#why)
+  - [Build and Run](#build-and-run)
+    - [Basic Authentication](#basic-authentication)
+    - [Static Serving Behavior](#static-serving-behavior)
+  - [Full-Text Search Engine](#full-text-search-engine)
+    - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
+    - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
+    - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
+    - [Algorithm and Design Approach](#algorithm-and-design-approach)
+  - [Redirects (`_redirects`)](#redirects-_redirects)
+    - [Rule Format \& Strict Validation](#rule-format--strict-validation)
+    - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
+  - [Running Tests](#running-tests)
+  - [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
+  - [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
 
 ## Why?
 
@@ -81,7 +81,7 @@ CLI options:
 - `-p <port>`: Port to listen on (default: `8081`)
 - `-d <docroot>`: Directory to serve static files from (default: `.`)
 - `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.7.0`)
+- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/0.8.0`)
 - `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
 - `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
 - `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
@@ -93,6 +93,7 @@ CLI options:
 - `-r <file>`: Load URL redirect and `410 Gone` rules from `<file>`
 - `-I`: Dry-run inspection for `-d <docroot>` and/or `-r <file>`, print stats, and exit without binding a socket
 - `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, or a URL path with optional `?query` for `-r`; requires `-I` and cannot be combined with both `-S` and `-r`)
+- `-Z`: Disable serving pre-compressed `.br` / `.gz` static files
 - `-v`: Print version and exit
 - `-h`: Show usage help
 
@@ -135,7 +136,9 @@ Security notes:
 - Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), and `X-Content-Type-Options: nosniff` on every response.
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
 - Serves `<docroot>/404.html` on missing files (`404`) and `<docroot>/410.html` on `410 Gone` rules when present, otherwise plain-text responses.
-- Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, `Cache-Control`, and handles `If-Modified-Since` (`304 Not Modified`).
+- Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, weak `ETag` (`W/"<ino>-<size>-<mtime>[-br|-gz]"`), and `Cache-Control`, returning `304 Not Modified` on `If-None-Match` (taking precedence over `If-Modified-Since` per RFC 9110) or `If-Modified-Since`.
+- Advertises `Accept-Ranges: bytes` on uncompressed responses and supports single-range `GET` requests (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`, returning `206 Partial Content` or `416 Range Not Satisfiable`), plus `If-Range` HTTP-date validation (`304`/weak `ETag` triggers a full `200 OK`). Multi-range and `HEAD` requests with `Range` fall back to `200 OK`. Common media extensions (`.mp4`, `.webm`, `.mp3`, `.ogg`, `.m4a`, `.wav`, `.avif`) are mapped cleanly.
+- Automatically serves pre-compressed `<file>.br` or `<file>.gz` companions (preferring `br` over `gzip` when `Accept-Encoding` permits, respecting `q=0` exclusions) while keeping the original `Content-Type`, setting `Content-Encoding` + `Vary: Accept-Encoding`, and assigning distinct weak `ETag` suffixes (`-br`/`-gz`). Pre-compressed serving skips symlinks (`O_NOFOLLOW`), skips stale `.br`/`.gz` files whose `mtime` is older than the uncompressed source file, is bypassed when `Range:` is present (so byte offsets always address the uncompressed file), and can be disabled with `-Z`.
 - Requires a single valid `Host` header on HTTP/1.1 requests and accepts both origin-form (`/path`) and absolute-form (`http(s)://host/path`) request targets.
 - Streams files in 16 KiB chunks over plain TCP or TLS.
 
@@ -403,7 +406,7 @@ On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare
   - Speaks HTTP/1.1 with `Connection: close` only (no HTTP Keep-Alive, HTTP/2, or HTTP/3).
   - Listens on IPv4 only (`AF_INET`); no IPv6 listener yet.
   - Supports `GET` and `HEAD` static serving only (`405` otherwise); no virtual hosting / SNI, CGI/FastCGI, or dynamic upstreams.
-  - No byte-range requests (`206 Partial Content`), weak `ETag` (`If-None-Match`), or `gzip`/`br` response compression yet (conditional caching uses `Last-Modified` / `If-Modified-Since`).
+  - No multi-range responses (`multipart/byteranges`; multi-range `Range:` headers fall back to `200 OK`) and no on-the-fly compression (only pre-compressed `<file>.br` and `<file>.gz` companions on disk are served).
   - Security headers (`X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`) are always sent and cannot be toggled off, so served pages cannot be framed.
   - Fixed request limits: `8 KiB` max request headers (`431`), `2048`-byte max path/query, `10 s` handshake+header deadline, and `300 s` response deadline.
 - **TLS & Basic Auth**:
@@ -419,29 +422,3 @@ On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare
 - **Operations & portability**:
   - Foreground logging to `stdout`/`stderr` only (no built-in log rotation, JSON access logs, or `X-Forwarded-For` parsing; rely on `systemd`/`journald`).
   - Targets POSIX / Unix-like operating systems (Linux and macOS).
-
-## Goals
-
-None. Just write some C and have fun parsing headers and read configuration files.
-
-I will probably stop once I feel the need of `automake/autoconf`.
-
-Also[segmentation fault]
-
-## Status
-
-- [x] Learn how to compile and debug C in macOS
-- [x] "Hello world!"
-- [x] Basic networking
-- [x] I have a server, and I can connect to it
-- [x] Fork or threads? Fork
-- [x] Blocking or not blocking? Blocking with fork
-- [x] Read the HTTP request
-- [x] Reply "Hello from Bzot" to the browser
-- [x] Core hardening (bounded headers, signal handling, I/O timeouts, worker cap)
-- [x] Unit and integration test suite
-- [x] Parse HTTP/1.1 requests and serve static files
-- [x] TLS 1.2+ via OpenSSL (`lib/tls.c`), privilege dropping, and systemd deployment guide
-- [x] HTTP Basic Authentication (`htpasswd` bcrypt compatibility and `bzot -P` hash generator)
-- [x] Built-in full-text search engine (`-S` `/search` JSON endpoint, `-I`/`-t` CLI inspector, and `SIGHUP` hot-reload)
-- [x] Redirects & `410 Gone` engine (`-r` `_redirects` rules, `-I`/`-t` CLI tester, and `SIGHUP` hot-reload)

@@ -215,6 +215,20 @@ static void test_parse_request(void) {
   assert(strcmp(req.query, "a=1&b=%20x") == 0);
   assert(http_parse_request("GET /dir HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 0);
   assert(req.query[0] == '\0');
+
+  /* Phase 5 headers: If-None-Match, Range, If-Range, and repeated Accept-Encoding */
+  assert(http_parse_request("GET /app.js HTTP/1.1\r\n"
+                            "Host: example.com\r\n"
+                            "If-None-Match: W/\"1-2-3\"\r\n"
+                            "Range: bytes=0-9\r\n"
+                            "If-Range: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+                            "Accept-Encoding: gzip\r\n"
+                            "Accept-Encoding: br\r\n\r\n",
+                            &req) == 0);
+  assert(strcmp(req.if_none_match, "W/\"1-2-3\"") == 0);
+  assert(strcmp(req.range, "bytes=0-9") == 0);
+  assert(strcmp(req.if_range, "Sun, 06 Nov 1994 08:49:37 GMT") == 0);
+  assert(strcmp(req.accept_encoding, "gzip, br") == 0);
 }
 
 /* Testing whether http_build_location collapses leading slashes and re-encodes unsafe bytes. */
@@ -254,7 +268,14 @@ static void test_mime_type(void) {
   assert(strcmp(http_mime_type("/STYLE.CSS"), "text/css; charset=utf-8") == 0);
   assert(strcmp(http_mime_type("/feed.xml"), "application/xml; charset=utf-8") == 0);
   assert(strcmp(http_mime_type("/img/pic.webp"), "image/webp") == 0);
+  assert(strcmp(http_mime_type("/img/pic.avif"), "image/avif") == 0);
   assert(strcmp(http_mime_type("/font.woff2"), "font/woff2") == 0);
+  assert(strcmp(http_mime_type("/video.mp4"), "video/mp4") == 0);
+  assert(strcmp(http_mime_type("/video.webm"), "video/webm") == 0);
+  assert(strcmp(http_mime_type("/audio.mp3"), "audio/mpeg") == 0);
+  assert(strcmp(http_mime_type("/audio.ogg"), "audio/ogg") == 0);
+  assert(strcmp(http_mime_type("/audio.m4a"), "audio/mp4") == 0);
+  assert(strcmp(http_mime_type("/audio.wav"), "audio/wav") == 0);
   assert(strcmp(http_mime_type("/noext"), "application/octet-stream") == 0);
   assert(strcmp(http_mime_type("/file.unknown"), "application/octet-stream") == 0);
 }
@@ -1487,6 +1508,88 @@ static void test_http_send_redirect_and_gone(void) {
   rmdir(root_real);
 }
 
+/* Testing whether http_format_etag and http_if_none_match implement distinct weak ETags cleanly. */
+static void test_etag_and_if_none_match(void) {
+  char id_etag[HTTP_MAX_ETAG];
+  char gz_etag[HTTP_MAX_ETAG];
+  char br_etag[HTTP_MAX_ETAG];
+
+  assert(http_format_etag(0x1234, 0x56, 0x7890, HTTP_ENC_IDENTITY, id_etag, sizeof(id_etag)));
+  assert(http_format_etag(0x1234, 0x56, 0x7890, HTTP_ENC_GZIP, gz_etag, sizeof(gz_etag)));
+  assert(http_format_etag(0x1234, 0x56, 0x7890, HTTP_ENC_BR, br_etag, sizeof(br_etag)));
+
+  assert(strcmp(id_etag, "W/\"1234-56-7890\"") == 0);
+  assert(strcmp(gz_etag, "W/\"1234-56-7890-gz\"") == 0);
+  assert(strcmp(br_etag, "W/\"1234-56-7890-br\"") == 0);
+  assert(strcmp(id_etag, gz_etag) != 0);
+  assert(strcmp(gz_etag, br_etag) != 0);
+
+  char tiny[6];
+  assert(http_format_etag(1, 2, 3, HTTP_ENC_IDENTITY, tiny, sizeof(tiny)) == false);
+
+  assert(http_if_none_match("W/\"1234-56-7890\"", id_etag) == true);
+  assert(http_if_none_match("w/\"1234-56-7890\"", id_etag) == true);
+  assert(http_if_none_match("\"1234-56-7890\"", id_etag) == true);
+  assert(http_if_none_match("\"other\", W/\"1234-56-7890\", \"another\"", id_etag) == true);
+  assert(http_if_none_match("*", id_etag) == true);
+
+  assert(http_if_none_match("W/\"1234-56-7890-gz\"", id_etag) == false);
+  assert(http_if_none_match("\"1234-56-7890\"garbage", id_etag) == false);
+  assert(http_if_none_match("\"unclosed", id_etag) == false);
+  assert(http_if_none_match("", id_etag) == false);
+  assert(http_if_none_match(NULL, id_etag) == false);
+}
+
+/* Testing whether http_parse_accept_encoding honors exact tokens and q=0 exclusions. */
+static void test_accept_encoding(void) {
+  assert(http_parse_accept_encoding(NULL) == 0);
+  assert(http_parse_accept_encoding("") == 0);
+  assert(http_parse_accept_encoding("deflate, zstd") == 0);
+  assert(http_parse_accept_encoding("x-gzip, notbr") == 0);
+  assert(http_parse_accept_encoding("gzip") == HTTP_AE_GZIP);
+  assert(http_parse_accept_encoding("BR, gzip") == (HTTP_AE_BR | HTTP_AE_GZIP));
+  assert(http_parse_accept_encoding("br;q=0, gzip;q=0.8") == HTTP_AE_GZIP);
+  assert(http_parse_accept_encoding("gzip; q = 0.000 , br;q=1.0") == HTTP_AE_BR);
+  assert(http_parse_accept_encoding("br;q=invalid, gzip;q=0.5") == HTTP_AE_GZIP);
+  assert(http_parse_accept_encoding("br, br;q=0") == 0);
+}
+
+/* Testing whether http_parse_range handles valid single ranges, 416 errors, and 200 fallbacks. */
+static void test_http_parse_range(void) {
+  int64_t s = -1;
+  int64_t e = -1;
+
+  assert(http_parse_range("bytes=0-9", 100, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 0 && e == 9);
+
+  assert(http_parse_range("BYTES=90-", 100, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 90 && e == 99);
+
+  assert(http_parse_range("bytes=-10", 100, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 90 && e == 99);
+
+  assert(http_parse_range("bytes=-500", 100, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 0 && e == 99);
+
+  assert(http_parse_range("bytes=50-9999", 100, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 50 && e == 99);
+
+  assert(http_parse_range("bytes=0-0", 1, &s, &e) == HTTP_RANGE_OK);
+  assert(s == 0 && e == 0);
+
+  /* Unsatisfiable single ranges -> 416 */
+  assert(http_parse_range("bytes=100-", 100, &s, &e) == HTTP_RANGE_UNSATISFIABLE);
+  assert(http_parse_range("bytes=20-10", 100, &s, &e) == HTTP_RANGE_UNSATISFIABLE);
+  assert(http_parse_range("bytes=-0", 100, &s, &e) == HTTP_RANGE_UNSATISFIABLE);
+  assert(http_parse_range("bytes=0-0", 0, &s, &e) == HTTP_RANGE_UNSATISFIABLE);
+
+  /* Multi-range or invalid syntax -> ignored (200 OK fallback) */
+  assert(http_parse_range("bytes=0-5, 10-15", 100, &s, &e) == HTTP_RANGE_NONE);
+  assert(http_parse_range("items=0-5", 100, &s, &e) == HTTP_RANGE_NONE);
+  assert(http_parse_range("bytes=abc-def", 100, &s, &e) == HTTP_RANGE_NONE);
+  assert(http_parse_range("bytes=-", 100, &s, &e) == HTTP_RANGE_NONE);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -1515,6 +1618,9 @@ int main(void) {
   test_redirects_parse_and_match();
   test_redirects_parse_rejects_invalid();
   test_http_send_redirect_and_gone();
+  test_etag_and_if_none_match();
+  test_accept_encoding();
+  test_http_parse_range();
 
   puts("All C unit tests passed.");
   return 0;

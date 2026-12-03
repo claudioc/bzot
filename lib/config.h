@@ -43,6 +43,7 @@ typedef struct {
   const char *user;
   bool enable_search;
   const char *redirects_file;
+  bool enable_precompressed;
 } bzot_config_t;
 
 static const bzot_config_t BZOT_DEFAULT_CONFIG = {
@@ -59,6 +60,7 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .user = NULL,
     .enable_search = false,
     .redirects_file = NULL,
+    .enable_precompressed = true,
 };
 
 #endif /* BZOT_CONFIG_H */

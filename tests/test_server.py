@@ -18,6 +18,7 @@
 
 import base64
 import concurrent.futures
+import gzip
 import json
 import os
 import shutil
@@ -155,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.7.0")
+        self.assertEqual(headers["server"], "bzot/0.8.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -444,7 +445,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 0.7.0 (+tls)" if bzot_has_tls() else "bzot 0.7.0"
+        expected = "bzot 0.8.0 (+tls)" if bzot_has_tls() else "bzot 0.8.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -625,7 +626,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/0.7.0")
+        self.assertEqual(headers["server"], "bzot/0.8.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -909,7 +910,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/0.7.0")
+                self.assertEqual(headers.get("server"), "bzot/0.8.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertIn("date", headers)
@@ -1891,6 +1892,367 @@ class BzotRedirectsIntegrationTest(unittest.TestCase):
             )
             self.assertNotEqual(bad_srv.returncode, 0)
             self.assertIn("drop", bad_srv.stderr)
+
+
+class BzotHttpEnhancementsIntegrationTest(unittest.TestCase):
+    """End-to-end tests for weak ETag / If-None-Match, Range (206/416) + If-Range, and .br/.gz serving."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls.docroot = os.path.join(cls.tmpdir.name, "site")
+        os.makedirs(cls.docroot)
+
+        cls.sample_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\n"
+        with open(os.path.join(cls.docroot, "index.html"), "wb") as f:
+            f.write(b"<h1>Phase 5 Test</h1>\n")
+        with open(os.path.join(cls.docroot, "data.bin"), "wb") as f:
+            f.write(cls.sample_bytes)
+        with open(os.path.join(cls.docroot, "empty.txt"), "wb") as f:
+            f.write(b"")
+        with open(os.path.join(cls.docroot, "clip.mp4"), "wb") as f:
+            f.write(b"FAKE-MP4-BYTES")
+
+        cls.js_plain = b"console.log('hello phase 5 uncompressed payload for testing');\n" * 4
+        cls.js_gz = gzip.compress(cls.js_plain)
+        cls.js_br = b"FAKE-BROTLI-STREAM-BYTES"
+        js_path = os.path.join(cls.docroot, "app.js")
+        with open(js_path, "wb") as f:
+            f.write(cls.js_plain)
+        with open(js_path + ".gz", "wb") as f:
+            f.write(cls.js_gz)
+        with open(js_path + ".br", "wb") as f:
+            f.write(cls.js_br)
+        # Ensure compressed variants are at least as new as app.js
+        now = time.time()
+        os.utime(js_path, (now - 10, now - 10))
+        os.utime(js_path + ".gz", (now, now))
+        os.utime(js_path + ".br", (now, now))
+
+        # Stale pre-compressed fixture: stale.js is newer than stale.js.gz / stale.js.br
+        cls.stale_plain = b"console.log('fresh plain content after edit');\n"
+        stale_path = os.path.join(cls.docroot, "stale.js")
+        with open(stale_path + ".gz", "wb") as f:
+            f.write(gzip.compress(b"old compressed"))
+        with open(stale_path + ".br", "wb") as f:
+            f.write(b"old-brotli")
+        with open(stale_path, "wb") as f:
+            f.write(cls.stale_plain)
+        os.utime(stale_path + ".gz", (now - 100, now - 100))
+        os.utime(stale_path + ".br", (now - 100, now - 100))
+        os.utime(stale_path, (now, now))
+
+        # Symlinked .br companion must be ignored (O_NOFOLLOW)
+        cls.sym_plain = b"console.log('symlink companion check');\n"
+        sym_path = os.path.join(cls.docroot, "sym.js")
+        with open(sym_path, "wb") as f:
+            f.write(cls.sym_plain)
+        os.symlink(js_path + ".br", sym_path + ".br")
+
+        cls.port = find_free_port()
+        cls.proc = subprocess.Popen(
+            [BZOT_BIN, "-p", str(cls.port), "-b", HOST, "-d", cls.docroot],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        cls.wait_listen(cls.port, cls.proc)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.send_signal(signal.SIGTERM)
+        out, err = cls.proc.communicate(timeout=3)
+        cls.tmpdir.cleanup()
+        if cls.proc.returncode != 0:
+            raise AssertionError(
+                f"Expected clean shutdown (exit 0), got {cls.proc.returncode}: {out} {err}"
+            )
+
+    @staticmethod
+    def wait_listen(port: int, proc: subprocess.Popen) -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise RuntimeError(f"bzot exited early ({proc.returncode}): {out} {err}")
+            try:
+                with socket.create_connection((HOST, port), timeout=0.2):
+                    return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        proc.kill()
+        raise RuntimeError("Timed out waiting for bzot to listen")
+
+    def send_raw(self, payload: bytes, port: int | None = None) -> bytes:
+        target_port = port if port is not None else self.port
+        with socket.create_connection((HOST, target_port), timeout=2) as sock:
+            sock.sendall(payload)
+            return recv_all(sock)
+
+    # Testing weak ETag generation, If-None-Match matching, RFC precedence over If-Modified-Since, and Basic Auth caching.
+    def test_etag_and_if_none_match_precedence(self) -> None:
+        status, headers, _ = parse_response(
+            self.send_raw(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status, "HTTP/1.1 200 OK")
+        etag = headers.get("etag", "")
+        self.assertTrue(etag.startswith('W/"') and etag.endswith('"'), etag)
+        self.assertEqual(headers.get("accept-ranges"), "bytes")
+        self.assertEqual(headers.get("vary"), "Accept-Encoding")
+        last_mod = headers["last-modified"]
+
+        strong_tag = etag[2:]
+        for inm in [etag, strong_tag, f'"nope", {etag}', "*"]:
+            with self.subTest(inm=inm):
+                st_304, h_304, b_304 = parse_response(
+                    self.send_raw(
+                        f"GET /index.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {inm}\r\n\r\n".encode(
+                            "ascii"
+                        )
+                    )
+                )
+                self.assertEqual(st_304, "HTTP/1.1 304 Not Modified")
+                self.assertEqual(h_304.get("etag"), etag)
+                self.assertEqual(h_304.get("last-modified"), last_mod)
+                self.assertEqual(h_304.get("vary"), "Accept-Encoding")
+                self.assertEqual(h_304.get("cache-control"), "public, max-age=3600")
+                self.assertEqual(b_304, b"")
+
+        # RFC 9110 precedence: mismatched If-None-Match overrides matching If-Modified-Since -> 200 OK
+        st_200, _, b_200 = parse_response(
+            self.send_raw(
+                f"GET /index.html HTTP/1.1\r\nHost: localhost\r\n"
+                f'If-None-Match: W/"wrong-tag"\r\n'
+                f"If-Modified-Since: {last_mod}\r\n\r\n".encode("ascii")
+            )
+        )
+        self.assertEqual(st_200, "HTTP/1.1 200 OK")
+        self.assertEqual(b_200, b"<h1>Phase 5 Test</h1>\n")
+
+        # Basic Auth + If-None-Match must keep Cache-Control: private, no-store on 304
+        with tempfile.TemporaryDirectory() as tmp:
+            htpath = os.path.join(tmp, "htpasswd")
+            p_res = subprocess.run(
+                [BZOT_BIN, "-P", "alice", "-A", htpath],
+                input="pw123\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+            with open(os.path.join(tmp, "secret.txt"), "wb") as f:
+                f.write(b"secret")
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", tmp, "-A", htpath],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.wait_listen(port, proc)
+                auth_hdr = b"Authorization: Basic " + base64.b64encode(b"alice:pw123") + b"\r\n"
+                _, h1, _ = parse_response(
+                    self.send_raw(
+                        b"GET /secret.txt HTTP/1.1\r\nHost: localhost\r\n" + auth_hdr + b"\r\n",
+                        port=port,
+                    )
+                )
+                auth_etag = h1["etag"]
+                st_a304, h_a304, _ = parse_response(
+                    self.send_raw(
+                        b"GET /secret.txt HTTP/1.1\r\nHost: localhost\r\n"
+                        + auth_hdr
+                        + b"If-None-Match: "
+                        + auth_etag.encode("ascii")
+                        + b"\r\n\r\n",
+                        port=port,
+                    )
+                )
+                self.assertEqual(st_a304, "HTTP/1.1 304 Not Modified")
+                self.assertEqual(h_a304.get("cache-control"), "private, no-store")
+                self.assertEqual(h_a304.get("etag"), auth_etag)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=3)
+
+    # Testing HTTP single-range 206 Partial Content, 416 Range Not Satisfiable, If-Range, and media MIME types.
+    def test_range_206_416_if_range_and_media_mime(self) -> None:
+        total = len(self.sample_bytes)
+        range_cases = [
+            ("bytes=0-9", f"bytes 0-9/{total}", self.sample_bytes[:10]),
+            ("bytes=50-", f"bytes 50-{total - 1}/{total}", self.sample_bytes[50:]),
+            ("bytes=-10", f"bytes {total - 10}-{total - 1}/{total}", self.sample_bytes[-10:]),
+            ("bytes=20-9999", f"bytes 20-{total - 1}/{total}", self.sample_bytes[20:]),
+        ]
+        for hdr_val, expected_cr, expected_body in range_cases:
+            with self.subTest(range=hdr_val):
+                st, hdrs, body = parse_response(
+                    self.send_raw(
+                        f"GET /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: {hdr_val}\r\n\r\n".encode(
+                            "ascii"
+                        )
+                    )
+                )
+                self.assertEqual(st, "HTTP/1.1 206 Partial Content")
+                self.assertEqual(hdrs.get("content-range"), expected_cr)
+                self.assertEqual(hdrs.get("content-length"), str(len(expected_body)))
+                self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                self.assertTrue(hdrs.get("etag", "").startswith('W/"'))
+                self.assertEqual(body, expected_body)
+
+        # Unsatisfiable ranges -> 416
+        for target, rng in [
+            (b"/data.bin", "bytes=9999-"),
+            (b"/data.bin", "bytes=10-5"),
+            (b"/data.bin", "bytes=-0"),
+            (b"/empty.txt", "bytes=0-0"),
+        ]:
+            expected_len = 0 if target == b"/empty.txt" else total
+            st_416, hdrs_416, _ = parse_response(
+                self.send_raw(
+                    b"GET " + target + f" HTTP/1.1\r\nHost: localhost\r\nRange: {rng}\r\n\r\n".encode("ascii")
+                )
+            )
+            self.assertEqual(st_416, "HTTP/1.1 416 Range Not Satisfiable")
+            self.assertEqual(hdrs_416.get("content-range"), f"bytes */{expected_len}")
+
+        # Multi-range and HEAD with Range fall back to 200 OK
+        st_multi, _, body_multi = parse_response(
+            self.send_raw(b"GET /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3, 5-8\r\n\r\n")
+        )
+        self.assertEqual(st_multi, "HTTP/1.1 200 OK")
+        self.assertEqual(body_multi, self.sample_bytes)
+
+        st_head, hdr_head, body_head = parse_response(
+            self.send_raw(b"HEAD /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n")
+        )
+        self.assertEqual(st_head, "HTTP/1.1 200 OK")
+        self.assertEqual(hdr_head.get("content-length"), str(total))
+        self.assertEqual(body_head, b"")
+
+        # If-Range: exact Last-Modified -> 206; stale date or weak ETag -> 200 OK
+        _, full_hdrs, _ = parse_response(
+            self.send_raw(b"HEAD /data.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        st_ir_ok, _, body_ir_ok = parse_response(
+            self.send_raw(
+                f"GET /data.bin HTTP/1.1\r\nHost: localhost\r\n"
+                f"Range: bytes=0-4\r\nIf-Range: {full_hdrs['last-modified']}\r\n\r\n".encode("ascii")
+            )
+        )
+        self.assertEqual(st_ir_ok, "HTTP/1.1 206 Partial Content")
+        self.assertEqual(body_ir_ok, self.sample_bytes[:5])
+
+        for bad_ir in ["Sun, 06 Nov 1994 08:49:37 GMT", full_hdrs["etag"]]:
+            st_ir_full, _, body_ir_full = parse_response(
+                self.send_raw(
+                    f"GET /data.bin HTTP/1.1\r\nHost: localhost\r\n"
+                    f"Range: bytes=0-4\r\nIf-Range: {bad_ir}\r\n\r\n".encode("ascii")
+                )
+            )
+            self.assertEqual(st_ir_full, "HTTP/1.1 200 OK")
+            self.assertEqual(body_ir_full, self.sample_bytes)
+
+        # Audio/video MIME type
+        st_mp4, hdr_mp4, _ = parse_response(
+            self.send_raw(b"HEAD /clip.mp4 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st_mp4, "HTTP/1.1 200 OK")
+        self.assertEqual(hdr_mp4.get("content-type"), "video/mp4")
+        self.assertEqual(hdr_mp4.get("accept-ranges"), "bytes")
+
+    # Testing pre-compressed .br/.gz serving, freshness check, ETag distinction, Range bypass, and -Z opt-out.
+    def test_precompressed_assets_and_opt_out(self) -> None:
+        # 1. Accept-Encoding: gzip, br prefers .br and preserves JS MIME type + Vary
+        st_br, hdr_br, body_br = parse_response(
+            self.send_raw(b"GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, br\r\n\r\n")
+        )
+        self.assertEqual(st_br, "HTTP/1.1 200 OK")
+        self.assertEqual(hdr_br.get("content-encoding"), "br")
+        self.assertEqual(hdr_br.get("content-type"), "application/javascript; charset=utf-8")
+        self.assertEqual(hdr_br.get("vary"), "Accept-Encoding")
+        self.assertIsNone(hdr_br.get("accept-ranges"))
+        self.assertTrue(hdr_br.get("etag", "").endswith('-br"'))
+        self.assertEqual(body_br, self.js_br)
+
+        # 2. br;q=0 falls back to .gz with distinct -gz ETag
+        st_gz, hdr_gz, body_gz = parse_response(
+            self.send_raw(b"GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br;q=0, gzip\r\n\r\n")
+        )
+        self.assertEqual(st_gz, "HTTP/1.1 200 OK")
+        self.assertEqual(hdr_gz.get("content-encoding"), "gzip")
+        self.assertEqual(hdr_gz.get("content-type"), "application/javascript; charset=utf-8")
+        self.assertEqual(hdr_gz.get("vary"), "Accept-Encoding")
+        self.assertTrue(hdr_gz.get("etag", "").endswith('-gz"'))
+        self.assertEqual(body_gz, self.js_gz)
+        self.assertNotEqual(hdr_br["etag"], hdr_gz["etag"])
+
+        # 3. Identity request still emits Vary: Accept-Encoding and uncompressed ETag
+        st_id, hdr_id, body_id = parse_response(
+            self.send_raw(b"GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st_id, "HTTP/1.1 200 OK")
+        self.assertIsNone(hdr_id.get("content-encoding"))
+        self.assertEqual(hdr_id.get("vary"), "Accept-Encoding")
+        self.assertEqual(hdr_id.get("accept-ranges"), "bytes")
+        self.assertEqual(body_id, self.js_plain)
+        self.assertNotIn(hdr_id["etag"], (hdr_br["etag"], hdr_gz["etag"]))
+
+        # 4. Stale .br/.gz (mtime < source) and symlinked .br companions are skipped
+        for path, expected_body in [(b"/stale.js", self.stale_plain), (b"/sym.js", self.sym_plain)]:
+            st_s, hdr_s, body_s = parse_response(
+                self.send_raw(
+                    b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br, gzip\r\n\r\n"
+                )
+            )
+            self.assertEqual(st_s, "HTTP/1.1 200 OK")
+            self.assertIsNone(hdr_s.get("content-encoding"))
+            self.assertEqual(body_s, expected_body)
+
+        # 5. Range + Accept-Encoding serves uncompressed 206 Partial Content
+        st_rng, hdr_rng, body_rng = parse_response(
+            self.send_raw(
+                b"GET /app.js HTTP/1.1\r\nHost: localhost\r\n"
+                b"Accept-Encoding: br, gzip\r\nRange: bytes=0-9\r\n\r\n"
+            )
+        )
+        self.assertEqual(st_rng, "HTTP/1.1 206 Partial Content")
+        self.assertIsNone(hdr_rng.get("content-encoding"))
+        self.assertEqual(body_rng, self.js_plain[:10])
+
+        # 6. Direct request to /app.js.gz is not double-encoded or varied
+        st_raw_gz, hdr_raw_gz, body_raw_gz = parse_response(
+            self.send_raw(b"GET /app.js.gz HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br, gzip\r\n\r\n")
+        )
+        self.assertEqual(st_raw_gz, "HTTP/1.1 200 OK")
+        self.assertIsNone(hdr_raw_gz.get("content-encoding"))
+        self.assertIsNone(hdr_raw_gz.get("vary"))
+        self.assertEqual(body_raw_gz, self.js_gz)
+
+        # 7. -Z flag disables pre-compressed serving and omits Vary: Accept-Encoding
+        port_z = find_free_port()
+        proc_z = subprocess.Popen(
+            [BZOT_BIN, "-p", str(port_z), "-b", HOST, "-d", self.docroot, "-Z"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.wait_listen(port_z, proc_z)
+            st_z, hdr_z, body_z = parse_response(
+                self.send_raw(
+                    b"GET /app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br, gzip\r\n\r\n",
+                    port=port_z,
+                )
+            )
+            self.assertEqual(st_z, "HTTP/1.1 200 OK")
+            self.assertIsNone(hdr_z.get("content-encoding"))
+            self.assertIsNone(hdr_z.get("vary"))
+            self.assertEqual(body_z, self.js_plain)
+        finally:
+            proc_z.send_signal(signal.SIGTERM)
+            proc_z.communicate(timeout=3)
 
 
 if __name__ == "__main__":
