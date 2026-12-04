@@ -1,10 +1,10 @@
 # BZOT - Built with Zero Overhead & Tracking
 
-[![CI](https://github.com/claudioc/bzot/actions/workflows/ci.yml/badge.svg)](https://github.com/claudioc/bzot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/claudioc/bzot)](https://github.com/claudioc/bzot/releases)
 [![License: GPL v3](https://img.shields.io/github/license/claudioc/bzot)](LICENSE)
-![Language](https://img.shields.io/github/languages/top/claudioc/bzot)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue)
-[![Version](https://img.shields.io/github/v/tag/claudioc/bzot?label=version)](https://github.com/claudioc/bzot/tags)
+![Language](https://img.shields.io/github/languages/top/claudioc/bzot)
+[![CI](https://github.com/claudioc/bzot/actions/workflows/ci.yml/badge.svg)](https://github.com/claudioc/bzot/actions/workflows/ci.yml)
 
 A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or runtime onto a VPS.
 
