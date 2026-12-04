@@ -4,6 +4,7 @@
 [![License: GPL v3](https://img.shields.io/github/license/claudioc/bzot)](LICENSE)
 ![Language](https://img.shields.io/github/languages/top/claudioc/bzot)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue)
+[![Version](https://img.shields.io/github/v/tag/claudioc/bzot?label=version)](https://github.com/claudioc/bzot/tags)
 
 A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or runtime onto a VPS.
 
@@ -17,27 +18,28 @@ A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z*
 Built with Zero Overhead & Tracking
 ```
 
-- [Main Features at a Glance](#main-features-at-a-glance)
-- [Use cases](#use-cases)
-- [Quick Start](#quick-start)
-- [CLI & Configuration Reference](#cli--configuration-reference)
-  - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
-- [Virtual Hosts & SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
-- [Basic Authentication](#basic-authentication)
-- [Static Serving Behavior](#static-serving-behavior)
-- [Full-Text Search Engine](#full-text-search-engine)
-  - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
-  - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
-  - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
-- [Redirects (`_redirects`)](#redirects-_redirects)
-  - [Rule Format \& Strict Validation](#rule-format--strict-validation)
-  - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
-- [Logging and Privacy](#logging-and-privacy)
-  - [Access Logs (`-L`)](#access-logs--l)
-  - [Security \& Privacy Response Headers](#security--privacy-response-headers)
-- [Running Tests & Benchmarks](#running-tests--benchmarks)
-- [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
-- [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
+- [BZOT - Built with Zero Overhead \& Tracking](#bzot---built-with-zero-overhead--tracking)
+  - [Main Features at a Glance](#main-features-at-a-glance)
+  - [Use cases](#use-cases)
+  - [Quick Start](#quick-start)
+  - [CLI \& Configuration Reference](#cli--configuration-reference)
+    - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
+  - [Virtual Hosts \& SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
+  - [Basic Authentication](#basic-authentication)
+  - [Static Serving Behavior](#static-serving-behavior)
+  - [Full-Text Search Engine](#full-text-search-engine)
+    - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
+    - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
+    - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
+  - [Redirects (`_redirects`)](#redirects-_redirects)
+    - [Rule Format \& Strict Validation](#rule-format--strict-validation)
+    - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
+  - [Logging and Privacy](#logging-and-privacy)
+    - [Access Logs (`-L`)](#access-logs--l)
+    - [Security \& Privacy Response Headers](#security--privacy-response-headers)
+  - [Running Tests \& Benchmarks](#running-tests--benchmarks)
+  - [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
+  - [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
 
 ## Main Features at a Glance
 
