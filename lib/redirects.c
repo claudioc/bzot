@@ -203,7 +203,7 @@ static bool parse_rule_line(redirect_table_t *tbl,
   }
 
   bool is_splat = false;
-  size_t match_src_len = src_len;
+  size_t raw_src_len = src_len;
   const char *star = strchr(src, '*');
   if (star != NULL) {
     if ((size_t)(star - src) != src_len - 1 || src_len < 2 || src[src_len - 2] != '/') {
@@ -215,8 +215,31 @@ static bool parse_rule_line(redirect_table_t *tbl,
       return false;
     }
     is_splat = true;
-    match_src_len = src_len - 1; /* Keep trailing '/' and strip '*' */
+    raw_src_len = src_len - 1; /* Keep trailing '/' and strip '*' */
   }
+
+  /*
+   * URL-decode the rule source so percent-encoded spaces (%20) and UTF-8 bytes
+   * match http_split_target()'s decoded req.path at runtime.
+   */
+  if (raw_src_len >= HTTP_MAX_PATH) {
+    fprintf(stderr, "Error: %s:%zu: source path exceeds maximum length\n", source_name, line_no);
+    return false;
+  }
+  char raw_src_buf[HTTP_MAX_PATH];
+  char decoded_src[HTTP_MAX_PATH];
+  memcpy(raw_src_buf, src, raw_src_len);
+  raw_src_buf[raw_src_len] = '\0';
+  if (http_url_decode(raw_src_buf, decoded_src, sizeof(decoded_src)) != 0 ||
+      has_ctl_char(decoded_src)) {
+    fprintf(stderr,
+            "Error: %s:%zu: invalid percent-encoding or control char in source '%s'\n",
+            source_name,
+            line_no,
+            src);
+    return false;
+  }
+  size_t match_src_len = strlen(decoded_src);
 
   int status = 301;
   if (ntok >= 3) {
@@ -343,8 +366,13 @@ static bool parse_rule_line(redirect_table_t *tbl,
       return false;
     }
 
-    // Reject direct self-loops (/a -> /a, /p/* -> /p/, /p/* -> /p/:splat)
-    if (!is_splat && strcmp(src, dest) == 0) {
+    // Reject direct self-loops (/a -> /a, /a%20b -> /a%20b, /p/* -> /p/, /p/* -> /p/:splat)
+    char decoded_dest[HTTP_MAX_PATH];
+    bool has_decoded_dest =
+        (is_root_rel && strchr(dest, '?') == NULL && strchr(dest, '#') == NULL &&
+         http_url_decode(dest, decoded_dest, sizeof(decoded_dest)) == 0);
+    if (!is_splat &&
+        (strcmp(src, dest) == 0 || (has_decoded_dest && strcmp(decoded_src, decoded_dest) == 0))) {
       fprintf(stderr,
               "Error: %s:%zu: direct self-redirect loop on '%s'\n",
               source_name,
@@ -353,10 +381,20 @@ static bool parse_rule_line(redirect_table_t *tbl,
       return false;
     }
     if (is_splat && is_root_rel) {
+      const char *cmp_dest = has_decoded_dest ? decoded_dest : dest;
+      size_t cmp_dlen = strlen(cmp_dest);
+      size_t cmp_splat_off = splat_offset;
+      if (has_splat && has_decoded_dest) {
+        const char *dsp = strstr(decoded_dest, ":splat");
+        if (dsp != NULL) {
+          cmp_splat_off = (size_t)(dsp - decoded_dest);
+        }
+      }
       bool same_prefix =
-          (strlen(dest) == match_src_len && memcmp(dest, src, match_src_len) == 0);
-      bool same_splat = (has_splat && splat_offset == match_src_len &&
-                         memcmp(dest, src, match_src_len) == 0 && dest[splat_offset + 6] == '\0');
+          (cmp_dlen == match_src_len && memcmp(cmp_dest, decoded_src, match_src_len) == 0);
+      bool same_splat = (has_splat && cmp_splat_off == match_src_len &&
+                         memcmp(cmp_dest, decoded_src, match_src_len) == 0 &&
+                         cmp_dest[cmp_splat_off + 6] == '\0');
       if (same_prefix || same_splat) {
         fprintf(stderr,
                 "Error: %s:%zu: direct splat self-redirect loop '%s -> %s'\n",
@@ -382,8 +420,7 @@ static bool parse_rule_line(redirect_table_t *tbl,
     free(rule.dest);
     return false;
   }
-  memcpy(rule.source, src, match_src_len);
-  rule.source[match_src_len] = '\0';
+  memcpy(rule.source, decoded_src, match_src_len + 1);
   rule.source_len = match_src_len;
   rule.dest_len = strlen(final_dest);
 

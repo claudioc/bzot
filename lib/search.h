@@ -74,9 +74,9 @@ typedef struct {
 } search_stats_t;
 
 /*
- * Normalizes a UTF-8 token slice into dst using ASCII lowercasing and Latin
- * accent folding (keeping [a-z0-9] and ignoring punctuation). Returns the
- * normalized byte length written (excluding the trailing NUL).
+ * Extracts and normalizes the first token from src[0..src_len) into dst using
+ * ASCII lowercasing and Latin accent folding, stopping at the first delimiter
+ * (matching index/query tokenization). Returns normalized byte length written.
  */
 size_t search_normalize_token(const char *src, size_t src_len, char *dst, size_t dst_size);
 

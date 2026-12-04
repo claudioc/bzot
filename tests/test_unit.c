@@ -229,8 +229,13 @@ static void test_parse_request(void) {
   assert(http_parse_request("GET ftp://example.com/file HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET http:///path HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
 
-  assert(http_parse_request("POST /submit HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 405);
-  assert(http_parse_request("DELETE /index.html HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 405);
+  /* Non-GET/HEAD methods still validate Host/headers and record method_name */
+  assert(http_parse_request("POST /submit HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 0);
+  assert(req.method == HTTP_METHOD_OTHER && strcmp(req.method_name, "POST") == 0);
+  assert(strcmp(req.path, "/submit") == 0);
+  assert(http_parse_request("DELETE /index.html HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 0);
+  assert(req.method == HTTP_METHOD_OTHER && strcmp(req.method_name, "DELETE") == 0);
+  assert(http_parse_request("POST /submit HTTP/1.1\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET relative/path HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET / HTTP/2.0\r\nHost: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET /bad%00 HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
@@ -751,6 +756,10 @@ static void test_search_normalize(void) {
   char tiny[4];
   assert(search_normalize_token("abcdef", 6, tiny, sizeof(tiny)) == 3);
   assert(strcmp(tiny, "abc") == 0);
+
+  /* Punctuation acts as a token delimiter, matching next_search_token() */
+  assert(search_normalize_token("don't", 5, out, sizeof(out)) == 3);
+  assert(strcmp(out, "don") == 0);
 }
 
 /* Testing whether search_extract_html parses fields, skips non-content tags, decodes entities, and detects noindex. */
@@ -767,7 +776,8 @@ static void test_search_extract_html(void) {
       "<noscript>enable js</noscript>"
       "<template>templateText</template>"
       "<textarea>textareaText</textarea>"
-      "<nav><a href=\"/\">NavMenuItem</a></nav>"
+      "<script src=/app.js/>var hidden_unquoted = 1;</script>"
+      "<nav data-url=/blog/><a href=\"/\">NavMenuItem</a></nav>"
       "<h1>Main&nbsp;Heading</h1>"
       "<h2>Sub&#232;</h2>"
       "<p>First</p><p>Second &#xE9;!</p>"
@@ -1399,6 +1409,18 @@ static void test_redirects_parse_and_match(void) {
 
   redirects_free(tbl);
 
+  /* Percent-encoded source paths (%20, UTF-8 %XX) match decoded req_path */
+  const char *enc_rules =
+      "/my%20old%20post  /new-post         301\n"
+      "/caf%C3%A9/*      /coffee/:splat    302\n";
+  redirect_table_t *etbl = redirects_parse(enc_rules, strlen(enc_rules), "enc");
+  assert(etbl != NULL);
+  assert(redirects_match(etbl, "/my old post", NULL, &m) == 1);
+  assert(m.status == 301 && strcmp(m.location, "/new-post") == 0);
+  assert(redirects_match(etbl, "/caf\xc3\xa9/latte", NULL, &m) == 1);
+  assert(m.status == 302 && strcmp(m.location, "/coffee/latte") == 0);
+  redirects_free(etbl);
+
   /* File loading + O_NOFOLLOW symlink rejection */
   char tmp_template[] = "/tmp/bzot_redir_XXXXXX";
   char *tmpdir = mkdtemp(tmp_template);
@@ -1448,6 +1470,9 @@ static void test_redirects_parse_rejects_invalid(void) {
       "no-leading-slash /b 301\n",
       "/src?q=1 /b 301\n",
       "/src#frag /b 301\n",
+      "/my%20self /my%20self 301\n",
+      "/bad%0Asource /b 301\n",
+      "/bad%ZZ /b 301\n",
       "/a/*/b /dest/:splat 301\n",
       "/blog* /posts/:splat 301\n",
       "/a/*/* /b/:splat 301\n",

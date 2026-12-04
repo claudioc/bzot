@@ -28,6 +28,7 @@
 #include "http.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -970,16 +971,19 @@ config_doc_t *config_load(const char *file_path) {
   }
 
   char real_buf[PATH_MAX];
+  if (realpath(file_path, real_buf) == NULL) {
+    fprintf(stderr, "Failed to resolve config file '%s': %s\n", file_path, strerror(errno));
+    free(buf);
+    return NULL;
+  }
   const char *base_dir = NULL;
-  if (realpath(file_path, real_buf) != NULL) {
-    char *slash = strrchr(real_buf, '/');
-    if (slash == real_buf) {
-      real_buf[1] = '\0';
-      base_dir = real_buf;
-    } else if (slash != NULL) {
-      *slash = '\0';
-      base_dir = real_buf;
-    }
+  char *slash = strrchr(real_buf, '/');
+  if (slash == real_buf) {
+    real_buf[1] = '\0';
+    base_dir = real_buf;
+  } else if (slash != NULL) {
+    *slash = '\0';
+    base_dir = real_buf;
   }
 
   config_doc_t *doc = config_parse(buf, total, base_dir, file_path);

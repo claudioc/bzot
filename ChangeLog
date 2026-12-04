@@ -10,6 +10,12 @@ All notable changes to `bzot` are documented in this file.
 - **HTTP/1.1 parser & authority hardening (`lib/http.c`, `lib/config.c`, `main.c`)**: Promoted shared `http_parse_port()` / `http_normalize_host()` helpers, enforced matching normalized hostnames between `absolute-form` URI authorities and `Host:` headers (rejecting `userinfo@` and mismatches with `400`), required strict RFC 9110 `tchar` header names without space-before-colon or control bytes, reset duplicate `Range:` headers to fall back to `200 OK`, and immediately rejected embedded `\0` bytes in request headers with `400` (`O(N)` boundary scan instead of 10s worker stall).
 - **Authenticated error `Cache-Control` (`lib/http.c`, `main.c`)**: Post-auth error responses (including custom `<docroot>/404.html` and `405` responses) now emit `Cache-Control: private, no-store` when Basic Auth is active.
 
+### Bug Fixes
+- **Deferred `405 Method Not Allowed` precedence (`lib/http.c`, `main.c`)**: `http_parse_request()` now parses target and headers for non-`GET`/`HEAD` methods instead of returning `405` early, so missing `Host:` (`400`), unknown virtual hosts / SNI mismatches (`421`), Basic Auth (`401`), and domain-level or `_redirects` `307`/`308` redirects execute properly on `POST`/`PUT`/`DELETE` before static serving returns `405`.
+- **Percent-encoded `_redirects` sources (`lib/redirects.c`)**: URL-decodes rule `source` paths at load time (and checks decoded self-loops and control characters) so rules with `%20` spaces or UTF-8 `%XX` sequences match decoded request paths.
+- **Unified search tokenization & HTML5 non-void tag handling (`lib/search.c`)**: Unified `search_normalize_token()` and `next_search_token()` on a single `scan_normalized_token()` implementation so punctuation splitting is consistent, and stopped treating non-void HTML5 tags ending with an unquoted `/` attribute (e.g. `<nav data-url=/blog/>` or `<script src=/x/>`) as self-closing.
+- **Fail-fast `realpath()` & structured deadline logs (`lib/config.c`, `main.c`, `lib/http.c`)**: `config_load()` and startup/reload `-f`/`-r` canonicalization now fail fast if `realpath()` fails instead of silently falling back; `SIGALRM` worker timeout logs now share `format_access_log_line()` (UTC timestamp + `/24`-masked or full IP respecting `-L`); and `http_serve_file()` receives `docroot_real` so `ENOENT` races still serve custom `404.html`.
+
 ## 1.0.0 - 2026-12-03
 
 ### Features

@@ -68,6 +68,7 @@ typedef enum {
 
 typedef struct {
   http_method_t method;
+  char method_name[16];
   char path[HTTP_MAX_PATH];
   char query[HTTP_MAX_PATH]; /* raw (still percent-encoded) query, without '?' */
   char host[HTTP_MAX_HOST];
@@ -122,7 +123,9 @@ bool http_normalize_host(const char *raw, char *out, size_t out_size, bool allow
  * Parses an HTTP/1.x request buffer (up to CRLFCRLF) into req.
  * Strips query strings/fragments, URL-decodes the target path, validates header
  * syntax and absolute-form authority vs. Host, and extracts conditional/range/auth
- * headers if present. Returns 0 on success, or an HTTP error status code (400 or 405).
+ * headers if present. Non-GET/HEAD methods set req->method = HTTP_METHOD_OTHER
+ * and still validate target/headers so 400/421/401/307/308 run before 405.
+ * Returns 0 on success, or 400 on malformed syntax.
  */
 int http_parse_request(const char *raw, http_request_t *req);
 
@@ -268,6 +271,7 @@ void http_send_redirect(net_conn_t *conn,
  * Returns the HTTP status code sent (200, 206, 304, 403, 404, 416, or 500).
  */
 int http_serve_file(net_conn_t *conn,
+                    const char *docroot_real,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header,

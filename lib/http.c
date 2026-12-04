@@ -483,13 +483,17 @@ int http_parse_request(const char *raw, http_request_t *req) {
     return 400;
   }
 
-  /* Validate method token */
+  /* Validate method token and preserve its name for logging and post-auth 405 checks */
   size_t method_len = (size_t)(sp1 - raw);
   for (size_t i = 0; i < method_len; i++) {
     if (!isupper((unsigned char)raw[i])) {
       return 400;
     }
   }
+  size_t mcopy = (method_len < sizeof(req->method_name) - 1) ? method_len
+                                                             : (sizeof(req->method_name) - 1);
+  memcpy(req->method_name, raw, mcopy);
+  req->method_name[mcopy] = '\0';
 
   if (method_len == 3 && memcmp(raw, "GET", 3) == 0) {
     req->method = HTTP_METHOD_GET;
@@ -497,7 +501,6 @@ int http_parse_request(const char *raw, http_request_t *req) {
     req->method = HTTP_METHOD_HEAD;
   } else {
     req->method = HTTP_METHOD_OTHER;
-    return 405;
   }
 
   /* Extract target path (origin-form "/..." or absolute-form "http(s)://host/...") */
@@ -1652,6 +1655,7 @@ static void send_range_not_satisfiable(net_conn_t *conn,
 }
 
 int http_serve_file(net_conn_t *conn,
+                    const char *docroot_real,
                     const char *file_path,
                     const http_request_t *req,
                     const char *server_header,
@@ -1661,7 +1665,7 @@ int http_serve_file(net_conn_t *conn,
   int fd = open(file_path, O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
     int err_status = (errno == EACCES || errno == ELOOP) ? 403 : 404;
-    http_send_error(conn, err_status, NULL, is_head, server_header, is_private);
+    http_send_error(conn, err_status, docroot_real, is_head, server_header, is_private);
     return err_status;
   }
 

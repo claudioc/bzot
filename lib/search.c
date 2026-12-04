@@ -261,6 +261,44 @@ static char fold_latin_cp(uint32_t cp) {
   return 0;
 }
 
+/*
+ * Scans text[*pos..len) for the next contiguous run of normalized alphanumeric
+ * characters, writing at most max_chars folded bytes to dst (NUL-terminated),
+ * consuming any excess characters of the same word, and setting *out_start (if
+ * non-NULL) to the byte offset where the token began. Returns bytes written.
+ */
+static size_t scan_normalized_token(const char *text,
+                                    size_t len,
+                                    size_t *pos,
+                                    char *dst,
+                                    size_t max_chars,
+                                    size_t *out_start) {
+  size_t tlen = 0;
+  bool in_token = false;
+
+  while (*pos < len) {
+    size_t prev_pos = *pos;
+    uint32_t cp = next_utf8_cp(text, len, pos);
+    char norm = fold_latin_cp(cp);
+    if (norm != 0) {
+      if (!in_token) {
+        in_token = true;
+        if (out_start != NULL) {
+          *out_start = prev_pos;
+        }
+      }
+      if (tlen < max_chars) {
+        dst[tlen++] = norm;
+      }
+    } else if (in_token) {
+      break;
+    }
+  }
+
+  dst[tlen] = '\0';
+  return tlen;
+}
+
 size_t search_normalize_token(const char *src, size_t src_len, char *dst, size_t dst_size) {
   if (dst == NULL || dst_size == 0) {
     return 0;
@@ -269,18 +307,12 @@ size_t search_normalize_token(const char *src, size_t src_len, char *dst, size_t
     dst[0] = '\0';
     return 0;
   }
-
-  size_t out = 0;
-  size_t pos = 0;
-  while (pos < src_len && out + 1 < dst_size && out < SEARCH_MAX_TERM_LEN) {
-    uint32_t cp = next_utf8_cp(src, src_len, &pos);
-    char norm = fold_latin_cp(cp);
-    if (norm != 0) {
-      dst[out++] = norm;
-    }
+  size_t max_chars = dst_size - 1;
+  if (max_chars > SEARCH_MAX_TERM_LEN) {
+    max_chars = SEARCH_MAX_TERM_LEN;
   }
-  dst[out] = '\0';
-  return out;
+  size_t pos = 0;
+  return scan_normalized_token(src, src_len, &pos, dst, max_chars, NULL);
 }
 
 static bool strbuf_grow(strbuf_t *sb, size_t add_len) {
@@ -689,7 +721,13 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
         tag_name[tlen] = '\0';
       }
 
-      bool self_closing = (end > pos + 1 && end < len && html[end - 1] == '/');
+      /*
+       * In HTML5, non-void elements (<script>, <style>, <nav>, <footer>, ...)
+       * never self-close on trailing '/' (e.g. <nav data-url=/blog/>); only
+       * foreign <svg .../> self-closes among our stateful tags.
+       */
+      bool self_closing =
+          (strcasecmp(tag_name, "svg") == 0 && end > pos + 1 && end < len && html[end - 1] == '/');
 
       if (tag_name[0] != '\0') {
         if (!closing) {
@@ -1027,39 +1065,16 @@ static bool next_search_token(const char *text,
                               char tok[SEARCH_MAX_TERM_LEN + 1],
                               size_t *out_len,
                               size_t *out_start) {
-  size_t tlen = 0;
-  size_t start = 0;
-
   while (*pos < len) {
-    size_t prev_pos = *pos;
-    uint32_t cp = next_utf8_cp(text, len, pos);
-    char norm = fold_latin_cp(cp);
-    if (norm != 0) {
-      if (tlen == 0) {
-        start = prev_pos;
-      }
-      if (tlen < SEARCH_MAX_TERM_LEN) {
-        tok[tlen++] = norm;
-      }
-    } else if (tlen >= SEARCH_MIN_TERM_LEN) {
-      tok[tlen] = '\0';
+    size_t start = 0;
+    size_t tlen = scan_normalized_token(text, len, pos, tok, SEARCH_MAX_TERM_LEN, &start);
+    if (tlen >= SEARCH_MIN_TERM_LEN) {
       *out_len = tlen;
       if (out_start != NULL) {
         *out_start = start;
       }
       return true;
-    } else {
-      tlen = 0;
     }
-  }
-
-  if (tlen >= SEARCH_MIN_TERM_LEN) {
-    tok[tlen] = '\0';
-    *out_len = tlen;
-    if (out_start != NULL) {
-      *out_start = start;
-    }
-    return true;
   }
   return false;
 }

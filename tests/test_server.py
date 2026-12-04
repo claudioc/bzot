@@ -946,6 +946,12 @@ class BzotAuthIntegrationTest(unittest.TestCase):
         self.assertEqual(headers_head.get("www-authenticate"), 'Basic realm="Secret Area", charset="UTF-8"')
         self.assertEqual(body_head, b"")
 
+        # Non-GET/HEAD methods without credentials must still receive 401 (not 405)
+        status_post_unauth, _, _ = parse_response(
+            self.send_raw(b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(status_post_unauth, "HTTP/1.1 401 Unauthorized")
+
     # Testing whether wrong passwords, old passwords, unknown users, and bad headers return 401.
     def test_invalid_credentials_return_401(self) -> None:
         bad_headers = [
@@ -1026,6 +1032,14 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                 self.assertEqual(status, "HTTP/1.1 404 Not Found")
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
                 self.assertEqual(body, b"<h1>Private 404</h1>\n")
+
+        # Authenticated POST to static content returns 405 with both Allow and private Cache-Control
+        st_405, hdrs_405, _ = parse_response(
+            self.send_raw(b"POST / HTTP/1.1\r\nHost: localhost\r\n" + hdr + b"\r\n")
+        )
+        self.assertEqual(st_405, "HTTP/1.1 405 Method Not Allowed")
+        self.assertEqual(hdrs_405.get("allow"), "GET, HEAD")
+        self.assertEqual(hdrs_405.get("cache-control"), "private, no-store")
 
 
 class BzotSearchIntegrationTest(unittest.TestCase):
@@ -1559,7 +1573,9 @@ class BzotRedirectsIntegrationTest(unittest.TestCase):
             (b"HEAD", b"/old", "HTTP/1.1 301 Moved Permanently", "/new", "public, max-age=3600"),
             (b"GET", b"/temp", "HTTP/1.1 302 Found", "/there", "no-cache"),
             (b"GET", b"/temp-method", "HTTP/1.1 307 Temporary Redirect", "/here", "no-cache"),
+            (b"POST", b"/temp-method", "HTTP/1.1 307 Temporary Redirect", "/here", "no-cache"),
             (b"GET", b"/perm-method", "HTTP/1.1 308 Permanent Redirect", "/forever", "public, max-age=3600"),
+            (b"POST", b"/perm-method", "HTTP/1.1 308 Permanent Redirect", "/forever", "public, max-age=3600"),
         ]
         for method, path, expected_status, expected_loc, expected_cc in cases:
             with self.subTest(method=method, path=path):
@@ -2842,6 +2858,17 @@ class BzotVhostsIntegrationTest(unittest.TestCase):
 
                 st_10, _, _ = parse_response(self.send_raw(port, b"GET / HTTP/1.0\r\n\r\n"))
                 self.assertEqual(st_10, "HTTP/1.1 421 Misdirected Request")
+
+                st_post_alien, _, _ = parse_response(
+                    self.send_raw(port, b"POST / HTTP/1.1\r\nHost: alien.example\r\n\r\n")
+                )
+                self.assertEqual(st_post_alien, "HTTP/1.1 421 Misdirected Request")
+
+                st_post_redir, hdrs_post_redir, _ = parse_response(
+                    self.send_raw(port, b"POST /submit HTTP/1.1\r\nHost: Cica.LI\r\n\r\n")
+                )
+                self.assertEqual(st_post_redir, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs_post_redir.get("location"), "https://site-a.test/submit")
             finally:
                 proc.send_signal(signal.SIGTERM)
                 out, err = proc.communicate(timeout=3)
@@ -2850,6 +2877,8 @@ class BzotVhostsIntegrationTest(unittest.TestCase):
             self.assertIn(" cica.li 301 GET /posts/a", out)
             self.assertIn(" site-b.test 200 GET /", out)
             self.assertIn(" alien.example 421 GET /", out)
+            self.assertIn(" alien.example 421 POST /", out)
+            self.assertIn(" cica.li 301 POST /submit", out)
             self.assertIn(" - 421 GET /", out)
 
     # Testing strict CLI/config rejection and offline -I / -I -t URL inspection for [site].
