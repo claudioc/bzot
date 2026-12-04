@@ -26,6 +26,7 @@
 #include "redirects.h"
 #include "fs.h"
 #include "http.h"
+#include "mem.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -52,6 +53,10 @@ struct redirect_table {
   redirect_rule_t *rules;
   size_t count;
   size_t cap;
+  size_t *exact_buckets;
+  size_t exact_mask;
+  size_t *splat_indices;
+  size_t splat_count;
   redirects_stats_t stats;
 };
 
@@ -442,6 +447,59 @@ static bool parse_rule_line(redirect_table_t *tbl,
   return true;
 }
 
+/* Builds an O(1) exact-rule hash index and ordered splat index preserving first-match-wins. */
+static bool build_redirect_index(redirect_table_t *tbl) {
+  if (tbl->stats.exact_rules > 0) {
+    size_t bucket_count = 16;
+    while (bucket_count < tbl->stats.exact_rules * 2) {
+      bucket_count *= 2;
+    }
+    tbl->exact_buckets = malloc(bucket_count * sizeof(size_t));
+    if (tbl->exact_buckets == NULL) {
+      return false;
+    }
+    for (size_t i = 0; i < bucket_count; i++) {
+      tbl->exact_buckets[i] = SIZE_MAX;
+    }
+    tbl->exact_mask = bucket_count - 1;
+
+    for (size_t i = 0; i < tbl->count; i++) {
+      const redirect_rule_t *r = &tbl->rules[i];
+      if (r->is_splat) {
+        continue;
+      }
+      size_t slot = (size_t)mem_fnv1a_hash(r->source, r->source_len) & tbl->exact_mask;
+      while (tbl->exact_buckets[slot] != SIZE_MAX) {
+        const redirect_rule_t *existing = &tbl->rules[tbl->exact_buckets[slot]];
+        if (existing->source_len == r->source_len &&
+            memcmp(existing->source, r->source, r->source_len) == 0) {
+          break; /* Keep earlier rule index for duplicate exact sources */
+        }
+        slot = (slot + 1) & tbl->exact_mask;
+      }
+      if (tbl->exact_buckets[slot] == SIZE_MAX) {
+        tbl->exact_buckets[slot] = i;
+      }
+    }
+  }
+
+  if (tbl->stats.splat_rules > 0) {
+    tbl->splat_indices = malloc(tbl->stats.splat_rules * sizeof(size_t));
+    if (tbl->splat_indices == NULL) {
+      return false;
+    }
+    size_t sc = 0;
+    for (size_t i = 0; i < tbl->count; i++) {
+      if (tbl->rules[i].is_splat) {
+        tbl->splat_indices[sc++] = i;
+      }
+    }
+    tbl->splat_count = sc;
+  }
+
+  return true;
+}
+
 redirect_table_t *redirects_parse(const char *buf, size_t len, const char *source_name) {
   if (buf == NULL && len > 0) {
     return NULL;
@@ -480,6 +538,11 @@ redirect_table_t *redirects_parse(const char *buf, size_t len, const char *sourc
     line_no++;
   }
 
+  if (!build_redirect_index(tbl)) {
+    redirects_free(tbl);
+    return NULL;
+  }
+
   clock_gettime(CLOCK_MONOTONIC, &t_end);
   double ms = (double)(t_end.tv_sec - t_start.tv_sec) * 1000.0 +
               (double)(t_end.tv_nsec - t_start.tv_nsec) / 1000000.0;
@@ -507,6 +570,8 @@ void redirects_free(redirect_table_t *tbl) {
     free(tbl->rules[i].source);
     free(tbl->rules[i].dest);
   }
+  free(tbl->exact_buckets);
+  free(tbl->splat_indices);
   free(tbl->rules);
   free(tbl);
 }
@@ -627,25 +692,47 @@ int redirects_match(const redirect_table_t *tbl,
     return -1;
   }
 
-  for (size_t i = 0; i < tbl->count; i++) {
-    const redirect_rule_t *rule = &tbl->rules[i];
-    bool matched = rule->is_splat ? (strncmp(req_path, rule->source, rule->source_len) == 0)
-                                  : (strcmp(req_path, rule->source) == 0);
-    if (!matched) {
-      continue;
-    }
+  size_t req_len = strlen(req_path);
+  size_t best_idx = SIZE_MAX;
 
-    out->status = rule->status;
-    out->rule_line = rule->line;
-    if (rule->status == 410) {
-      out->location[0] = '\0';
-      return 1;
+  if (tbl->exact_buckets != NULL) {
+    size_t slot = (size_t)mem_fnv1a_hash(req_path, req_len) & tbl->exact_mask;
+    while (tbl->exact_buckets[slot] != SIZE_MAX) {
+      size_t idx = tbl->exact_buckets[slot];
+      const redirect_rule_t *rule = &tbl->rules[idx];
+      if (rule->source_len == req_len && memcmp(rule->source, req_path, req_len) == 0) {
+        best_idx = idx;
+        break;
+      }
+      slot = (slot + 1) & tbl->exact_mask;
     }
-    if (!build_rule_location(rule, req_path, req_query, out->location, sizeof(out->location))) {
-      return -1;
-    }
-    return 1;
   }
 
-  return 0;
+  for (size_t s = 0; s < tbl->splat_count; s++) {
+    size_t idx = tbl->splat_indices[s];
+    if (idx >= best_idx) {
+      break;
+    }
+    const redirect_rule_t *rule = &tbl->rules[idx];
+    if (req_len >= rule->source_len && memcmp(req_path, rule->source, rule->source_len) == 0) {
+      best_idx = idx;
+      break;
+    }
+  }
+
+  if (best_idx == SIZE_MAX) {
+    return 0;
+  }
+
+  const redirect_rule_t *rule = &tbl->rules[best_idx];
+  out->status = rule->status;
+  out->rule_line = rule->line;
+  if (rule->status == 410) {
+    out->location[0] = '\0';
+    return 1;
+  }
+  if (!build_rule_location(rule, req_path, req_query, out->location, sizeof(out->location))) {
+    return -1;
+  }
+  return 1;
 }

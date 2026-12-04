@@ -16,6 +16,11 @@ All notable changes to `bzot` are documented in this file.
 - **Unified search tokenization & HTML5 non-void tag handling (`lib/search.c`)**: Unified `search_normalize_token()` and `next_search_token()` on a single `scan_normalized_token()` implementation so punctuation splitting is consistent, and stopped treating non-void HTML5 tags ending with an unquoted `/` attribute (e.g. `<nav data-url=/blog/>` or `<script src=/x/>`) as self-closing.
 - **Fail-fast `realpath()` & structured deadline logs (`lib/config.c`, `main.c`, `lib/http.c`)**: `config_load()` and startup/reload `-f`/`-r` canonicalization now fail fast if `realpath()` fails instead of silently falling back; `SIGALRM` worker timeout logs now share `format_access_log_line()` (UTC timestamp + `/24`-masked or full IP respecting `-L`); and `http_serve_file()` receives `docroot_real` so `ENOENT` races still serve custom `404.html`.
 
+### Performance
+- **Single-allocation rare-term-first search (`lib/search.c`)**: Replaced `search_query()`'s 5 per-query heap allocations and full-corpus sweeps with a single candidate array, rare-term-first AND intersection, and zero-allocation 0-hit early exit, plus span-chunked HTML text extraction in `strbuf_append_text()`.
+- **`O(1)` redirect lookup (`lib/redirects.c`, `lib/mem.h`)**: Promoted shared `mem_fnv1a_hash()` into `lib/mem.h` and built an `O(1)` exact-rule hash table plus compact splat-rule index in `redirects_parse()` while preserving strict first-match-wins precedence.
+- **Reduced static serving syscalls & span-chunked JSON (`lib/http.h`, `lib/http.c`)**: Added an `lstat()` fast-path for non-symlink `index.html` and direct `O_NOFOLLOW` open for custom `404.html`/`410.html` pages, removed redundant `access(R_OK)` checks, and chunked safe ASCII spans in `json_buf_append_escaped()`.
+
 ## 1.0.0 - 2026-12-03
 
 ### Features

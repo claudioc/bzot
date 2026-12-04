@@ -179,8 +179,8 @@ http_range_result_t http_parse_range(const char *header,
  * Blocks path traversal and symlinks escaping docroot_real (403), hides
  * dotfiles/dot-directories such as .git or .env (404, except /.well-known/)
  * as well as root /_redirects and root /bzot.conf (404), detects directories
- * missing a trailing slash (301 with *needs_redirect = true), resolves directory
- * indexes to index.html, and verifies readability.
+ * missing a trailing slash (301 with *needs_redirect = true), and resolves
+ * directory indexes to index.html (read permissions are enforced at open() time).
  * Returns 200 on a servable regular file, 301 for redirect, or 400/403/404.
  */
 int http_resolve_path(const char *docroot_real,

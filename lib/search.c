@@ -25,6 +25,7 @@
 #include "search.h"
 #include "fs.h"
 #include "http.h"
+#include "mem.h"
 
 #include <dirent.h>
 #include <limits.h>
@@ -361,13 +362,21 @@ static bool strbuf_append_raw(strbuf_t *sb, const char *bytes, size_t n) {
 
 /* Appends text to sb while collapsing runs of whitespace to single spaces. */
 static bool strbuf_append_text(strbuf_t *sb, const char *bytes, size_t n) {
-  for (size_t i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)bytes[i];
-    if (is_ascii_space(c)) {
+  size_t i = 0;
+  while (i < n) {
+    if (is_ascii_space((unsigned char)bytes[i])) {
       strbuf_mark_space(sb);
+      i++;
+      while (i < n && is_ascii_space((unsigned char)bytes[i])) {
+        i++;
+      }
     } else {
-      char ch = (char)c;
-      if (!strbuf_append_raw(sb, &ch, 1)) {
+      size_t start = i;
+      i++;
+      while (i < n && !is_ascii_space((unsigned char)bytes[i])) {
+        i++;
+      }
+      if (!strbuf_append_raw(sb, bytes + start, i - start)) {
         return false;
       }
     }
@@ -1079,16 +1088,6 @@ static bool next_search_token(const char *text,
   return false;
 }
 
-/* FNV-1a 64-bit hash for temporary inverted-index term lookup. */
-static uint64_t fnv1a_hash(const char *s, size_t len) {
-  uint64_t h = 14695981039346656037ULL;
-  for (size_t i = 0; i < len; i++) {
-    h ^= (unsigned char)s[i];
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
 static bool term_hash_init(term_hash_t *th, size_t cap) {
   th->slots = malloc(cap * sizeof(size_t));
   if (th->slots == NULL) {
@@ -1114,7 +1113,7 @@ static bool term_hash_rehash(term_hash_t *th, const search_index_t *idx, size_t 
       continue;
     }
     const search_term_t *t = &idx->terms[tid];
-    size_t slot = (size_t)fnv1a_hash(t->term, t->term_len) & mask;
+    size_t slot = (size_t)mem_fnv1a_hash(t->term, t->term_len) & mask;
     while (next.slots[slot] != SIZE_MAX) {
       slot = (slot + 1) & mask;
     }
@@ -1140,7 +1139,7 @@ static bool add_posting(search_index_t *idx,
   }
 
   size_t mask = th->cap - 1;
-  size_t slot = (size_t)fnv1a_hash(term, term_len) & mask;
+  size_t slot = (size_t)mem_fnv1a_hash(term, term_len) & mask;
   size_t tid = SIZE_MAX;
 
   while (th->slots[slot] != SIZE_MAX) {
@@ -1552,6 +1551,8 @@ static size_t lower_bound_term(const search_index_t *idx, const char *key) {
 typedef struct {
   uint32_t doc_id;
   double score;
+  double step_best;
+  uint8_t step_seen;
 } score_cand_t;
 
 static int cmp_cand_desc(const void *a, const void *b) {
@@ -1659,6 +1660,9 @@ int search_query(const search_index_t *idx,
   if (idx == NULL || idx->doc_count == 0 || query == NULL) {
     return 0;
   }
+  if (idx->doc_count > SEARCH_MAX_DOCS) {
+    return -1;
+  }
 
   if (limit == 0) {
     limit = SEARCH_DEFAULT_LIMIT;
@@ -1673,31 +1677,22 @@ int search_query(const search_index_t *idx,
     return 0;
   }
 
-  double *total_scores = calloc(idx->doc_count, sizeof(double));
-  double *best_for_qt = calloc(idx->doc_count, sizeof(double));
-  uint8_t *match_counts = calloc(idx->doc_count, sizeof(uint8_t));
-  uint8_t *seen_in_qt = calloc(idx->doc_count, sizeof(uint8_t));
-  score_cand_t *cands = malloc(idx->doc_count * sizeof(score_cand_t));
-  if (total_scores == NULL || best_for_qt == NULL || match_counts == NULL ||
-      seen_in_qt == NULL || cands == NULL) {
-    free(total_scores);
-    free(best_for_qt);
-    free(match_counts);
-    free(seen_in_qt);
-    free(cands);
-    return -1;
-  }
-
-  const double k1 = 1.2;
-  const double b = 0.4;
-  const double n_docs = (double)idx->doc_count;
+  /*
+   * Pre-scan matching term ranges and posting fanout before allocating so any
+   * 0-hit term exits immediately and AND intersection starts with the rarest term.
+   */
+  size_t start_ti[SEARCH_MAX_QUERY_TERMS];
+  size_t exp_count[SEARCH_MAX_QUERY_TERMS];
+  size_t fanout[SEARCH_MAX_QUERY_TERMS];
+  size_t order[SEARCH_MAX_QUERY_TERMS];
 
   for (size_t q = 0; q < qcount; q++) {
     size_t ti = lower_bound_term(idx, qterms[q]);
-    uint8_t qt_tag = (uint8_t)(q + 1);
     bool allow_prefix = (qlens[q] >= SEARCH_MIN_PREFIX_LEN);
     size_t expansions = 0;
+    size_t term_fanout = 0;
 
+    start_ti[q] = ti;
     while (ti < idx->term_count &&
            idx->terms[ti].term_len >= qlens[q] &&
            memcmp(idx->terms[ti].term, qterms[q], qlens[q]) == 0) {
@@ -1709,13 +1704,64 @@ int search_query(const search_index_t *idx,
         break;
       }
       expansions++;
+      term_fanout += t->posting_count;
+      if (!allow_prefix) {
+        break;
+      }
+      ti++;
+    }
 
+    if (expansions == 0 || term_fanout == 0) {
+      return 0;
+    }
+    exp_count[q] = expansions;
+    fanout[q] = term_fanout;
+    order[q] = q;
+  }
+
+  for (size_t i = 1; i < qcount; i++) {
+    size_t key = order[i];
+    size_t j = i;
+    while (j > 0 && fanout[order[j - 1]] > fanout[key]) {
+      order[j] = order[j - 1];
+      j--;
+    }
+    order[j] = key;
+  }
+
+  size_t max_cands = (fanout[order[0]] < idx->doc_count) ? fanout[order[0]] : idx->doc_count;
+  score_cand_t *cands = malloc(max_cands * sizeof(*cands));
+  if (cands == NULL) {
+    return -1;
+  }
+
+  /* Maps doc_id -> 1-based index in cands[] (0 means not an active candidate). */
+  uint16_t slot_plus_one[SEARCH_MAX_DOCS] = {0};
+  size_t cand_count = 0;
+
+  const double k1 = 1.2;
+  const double b = 0.4;
+  const double n_docs = (double)idx->doc_count;
+
+  for (size_t step = 0; step < qcount; step++) {
+    size_t q = order[step];
+    uint8_t tag = (uint8_t)step;
+    size_t ti_start = start_ti[q];
+    size_t ti_end = ti_start + exp_count[q];
+
+    for (size_t ti = ti_start; ti < ti_end; ti++) {
+      const search_term_t *t = &idx->terms[ti];
       double df = (double)t->posting_count;
       double idf = log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
       double prefix_mult = (t->term_len == qlens[q]) ? 1.25 : 1.0;
 
       for (size_t p = 0; p < t->posting_count; p++) {
         uint32_t doc_id = t->postings[p].doc_id;
+        uint16_t slot = slot_plus_one[doc_id];
+        if (step > 0 && slot == 0) {
+          continue;
+        }
+
         double dl = idx->docs[doc_id].token_count;
         double tf_body = (double)t->postings[p].tf_body;
         uint8_t fields = t->postings[p].fields;
@@ -1735,40 +1781,51 @@ int search_query(const search_index_t *idx,
         }
 
         double term_score = idf * prefix_mult * contrib;
-        if (seen_in_qt[doc_id] != qt_tag) {
-          seen_in_qt[doc_id] = qt_tag;
-          match_counts[doc_id]++;
-          best_for_qt[doc_id] = term_score;
-        } else if (term_score > best_for_qt[doc_id]) {
-          best_for_qt[doc_id] = term_score;
+        if (step == 0) {
+          if (slot == 0) {
+            cands[cand_count].doc_id = doc_id;
+            cands[cand_count].score = term_score;
+            cands[cand_count].step_best = 0.0;
+            cands[cand_count].step_seen = 0;
+            slot_plus_one[doc_id] = (uint16_t)(cand_count + 1);
+            cand_count++;
+          } else if (term_score > cands[slot - 1].score) {
+            cands[slot - 1].score = term_score;
+          }
+        } else {
+          score_cand_t *c = &cands[slot - 1];
+          if (c->step_seen != tag) {
+            c->step_seen = tag;
+            c->step_best = term_score;
+          } else if (term_score > c->step_best) {
+            c->step_best = term_score;
+          }
         }
       }
-      if (!allow_prefix) {
-        break;
-      }
-      ti++;
     }
 
-    for (size_t d = 0; d < idx->doc_count; d++) {
-      if (seen_in_qt[d] == qt_tag) {
-        total_scores[d] += best_for_qt[d];
+    if (step > 0) {
+      size_t kept = 0;
+      for (size_t i = 0; i < cand_count; i++) {
+        uint32_t doc_id = cands[i].doc_id;
+        if (cands[i].step_seen == tag) {
+          cands[i].score += cands[i].step_best;
+          if (kept != i) {
+            cands[kept] = cands[i];
+          }
+          slot_plus_one[doc_id] = (uint16_t)(kept + 1);
+          kept++;
+        } else {
+          slot_plus_one[doc_id] = 0;
+        }
+      }
+      cand_count = kept;
+      if (cand_count == 0) {
+        free(cands);
+        return 0;
       }
     }
   }
-
-  size_t cand_count = 0;
-  for (size_t d = 0; d < idx->doc_count; d++) {
-    if (match_counts[d] == qcount) {
-      cands[cand_count].doc_id = (uint32_t)d;
-      cands[cand_count].score = total_scores[d];
-      cand_count++;
-    }
-  }
-
-  free(total_scores);
-  free(best_for_qt);
-  free(match_counts);
-  free(seen_in_qt);
 
   out->total = cand_count;
   if (cand_count == 0) {

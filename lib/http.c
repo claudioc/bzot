@@ -1154,13 +1154,11 @@ http_range_result_t http_parse_range(const char *header,
 
 /*
  * Resolves candidate via realpath(), enforces docroot confinement and hidden-path
- * hiding, verifies it is a regular file (and readable when check_access is true),
- * and copies the resolved path into out_path (if non-NULL). Returns 200 on
- * success or 400/403/404.
+ * hiding, verifies it is a regular file, and copies the resolved path into
+ * out_path (if non-NULL). Returns 200 on success or 400/403/404.
  */
 static int resolve_confined_regfile(const char *docroot_real,
                                     const char *candidate,
-                                    bool check_access,
                                     char *out_path,
                                     size_t out_size) {
   char resolved[PATH_MAX];
@@ -1175,9 +1173,6 @@ static int resolve_confined_regfile(const char *docroot_real,
   }
   struct stat st;
   if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
-    return 403;
-  }
-  if (check_access && access(resolved, R_OK) != 0) {
     return 403;
   }
   if (out_path != NULL) {
@@ -1252,13 +1247,29 @@ int http_resolve_path(const char *docroot_real,
     if (idx_n < 0 || (size_t)idx_n >= sizeof(index_candidate)) {
       return 400;
     }
-    return resolve_confined_regfile(docroot_real, index_candidate, true, out_path, out_size);
+    /*
+     * Fast-path non-symlink index.html: resolved is already canonical, confined
+     * to docroot_real, and free of hidden segments. Only symlinks need a second
+     * realpath() confinement check.
+     */
+    struct stat ist;
+    if (lstat(index_candidate, &ist) != 0) {
+      return (errno == EACCES) ? 403 : 404;
+    }
+    if (S_ISLNK(ist.st_mode)) {
+      return resolve_confined_regfile(docroot_real, index_candidate, out_path, out_size);
+    }
+    if (!S_ISREG(ist.st_mode)) {
+      return 403;
+    }
+    if (strlen(index_candidate) + 1 > out_size) {
+      return 400;
+    }
+    strcpy(out_path, index_candidate);
+    return 200;
   }
 
   if (!S_ISREG(st.st_mode)) {
-    return 403;
-  }
-  if (access(resolved, R_OK) != 0) {
     return 403;
   }
   if (strlen(resolved) + 1 > out_size) {
@@ -1333,9 +1344,12 @@ void http_send_error(net_conn_t *conn,
     char candidate[PATH_MAX];
     char resolved[PATH_MAX];
     int n = snprintf(candidate, sizeof(candidate), "%s/%s", docroot_real, custom_page);
-    if (n > 0 && (size_t)n < sizeof(candidate) &&
-        resolve_confined_regfile(docroot_real, candidate, false, resolved, sizeof(resolved)) == 200) {
-      int fd = open(resolved, O_RDONLY | O_NOFOLLOW);
+    if (n > 0 && (size_t)n < sizeof(candidate)) {
+      int fd = open(candidate, O_RDONLY | O_NOFOLLOW);
+      if (fd < 0 && errno == ELOOP &&
+          resolve_confined_regfile(docroot_real, candidate, resolved, sizeof(resolved)) == 200) {
+        fd = open(resolved, O_RDONLY | O_NOFOLLOW);
+      }
       if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -1980,6 +1994,17 @@ static bool json_buf_append_escaped(json_buf_t *jb, const char *s) {
 
   const unsigned char *p = (const unsigned char *)(s != NULL ? s : "");
   while (*p != '\0') {
+    const unsigned char *span = p;
+    while (*p >= 0x20 && *p < 0x80 && *p != '"' && *p != '\\') {
+      p++;
+    }
+    if (p > span) {
+      if (!json_buf_append(jb, (const char *)span, (size_t)(p - span))) {
+        return false;
+      }
+      continue;
+    }
+
     unsigned char c = *p;
     if (c == '"') {
       if (!json_buf_append(jb, "\\\"", 2)) {

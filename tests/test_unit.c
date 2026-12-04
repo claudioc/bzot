@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -433,6 +434,25 @@ static void test_resolve_path(void) {
   assert(http_resolve_path(root_real, "/bzot.conf", resolved, sizeof(resolved), &redirect) == 404);
   assert(http_resolve_path(root_real, "/blog/../bzot.conf", resolved, sizeof(resolved), &redirect) == 404);
   unlink(conf_file);
+
+  /* Symlinked index.html: valid in-docroot -> 200, escape -> 403, dotfile -> 404 */
+  char symdir[PATH_MAX + 32];
+  char symindex[PATH_MAX + 32];
+  assert((size_t)snprintf(symdir, sizeof(symdir), "%s/symdir", root_real) < sizeof(symdir));
+  assert((size_t)snprintf(symindex, sizeof(symindex), "%s/symdir/index.html", root_real) <
+         sizeof(symindex));
+  assert(mkdir(symdir, 0755) == 0);
+  assert(symlink("../index.html", symindex) == 0);
+  assert(http_resolve_path(root_real, "/symdir/", resolved, sizeof(resolved), &redirect) == 200);
+  assert(strcmp(resolved, path) == 0);
+  unlink(symindex);
+  assert(symlink("/etc/hosts", symindex) == 0);
+  assert(http_resolve_path(root_real, "/symdir/", resolved, sizeof(resolved), &redirect) == 403);
+  unlink(symindex);
+  assert(symlink("../.env", symindex) == 0);
+  assert(http_resolve_path(root_real, "/symdir/", resolved, sizeof(resolved), &redirect) == 404);
+  unlink(symindex);
+  rmdir(symdir);
 
   unlink(dotlink);
   unlink(wkfile);
@@ -1005,13 +1025,26 @@ static void test_search_index_and_query(void) {
   assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
   search_results_free(&res);
 
-  /* Multi-word AND semantics */
+  /* Multi-word AND semantics (order-invariant scores + 0-hit early exit in any position) */
   assert(search_query(idx, "server cryptography", 10, &res) == 0);
   assert(res.total == 1);
   assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  double sc_fwd = res.hits[0].score;
+  search_results_free(&res);
+
+  assert(search_query(idx, "cryptography server", 10, &res) == 0);
+  assert(res.total == 1);
+  assert(strcmp(res.hits[0].url, "/posts/c-server/") == 0);
+  assert(fabs(res.hits[0].score - sc_fwd) < 1e-9);
   search_results_free(&res);
 
   assert(search_query(idx, "server nonexistent", 10, &res) == 0);
+  assert(res.total == 0);
+  assert(res.count == 0);
+  assert(res.hits == NULL);
+  search_results_free(&res);
+
+  assert(search_query(idx, "nonexistent server", 10, &res) == 0);
   assert(res.total == 0);
   assert(res.count == 0);
   assert(res.hits == NULL);
@@ -1420,6 +1453,38 @@ static void test_redirects_parse_and_match(void) {
   assert(redirects_match(etbl, "/caf\xc3\xa9/latte", NULL, &m) == 1);
   assert(m.status == 302 && strcmp(m.location, "/coffee/latte") == 0);
   redirects_free(etbl);
+
+  /* Large table: O(1) exact lookup, duplicate first-match-wins, and exact vs splat ordering */
+  {
+    char big_rules[16384];
+    size_t bpos = 0;
+    bpos += (size_t)snprintf(big_rules + bpos, sizeof(big_rules) - bpos,
+                             "/dup /dup-first 301\n"
+                             "/dup /dup-second 302\n"
+                             "/early/* /early-splat/:splat 302\n"
+                             "/early/exact /early-exact 301\n");
+    for (int i = 0; i < 200; i++) {
+      bpos += (size_t)snprintf(big_rules + bpos, sizeof(big_rules) - bpos,
+                               "/r-%03d /dest-%03d 301\n", i, i);
+    }
+    bpos += (size_t)snprintf(big_rules + bpos, sizeof(big_rules) - bpos,
+                             "/late/exact /late-exact 308\n"
+                             "/late/* /late-splat/:splat 302\n");
+    redirect_table_t *btbl = redirects_parse(big_rules, bpos, "big_rules");
+    assert(btbl != NULL);
+    assert(redirects_match(btbl, "/dup", NULL, &m) == 1 && m.status == 301 &&
+           strcmp(m.location, "/dup-first") == 0);
+    assert(redirects_match(btbl, "/early/exact", NULL, &m) == 1 && m.status == 302 &&
+           strcmp(m.location, "/early-splat/exact") == 0);
+    assert(redirects_match(btbl, "/r-199", NULL, &m) == 1 && m.status == 301 &&
+           strcmp(m.location, "/dest-199") == 0);
+    assert(redirects_match(btbl, "/late/exact", NULL, &m) == 1 && m.status == 308 &&
+           strcmp(m.location, "/late-exact") == 0);
+    assert(redirects_match(btbl, "/late/other", NULL, &m) == 1 && m.status == 302 &&
+           strcmp(m.location, "/late-splat/other") == 0);
+    assert(redirects_match(btbl, "/unmatched", NULL, &m) == 0);
+    redirects_free(btbl);
+  }
 
   /* File loading + O_NOFOLLOW symlink rejection */
   char tmp_template[] = "/tmp/bzot_redir_XXXXXX";
