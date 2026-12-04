@@ -5,9 +5,7 @@
 ![Language](https://img.shields.io/github/languages/top/claudioc/bzot)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-blue)
 
-A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or a megabyte of dependencies onto a VPS.
-
-It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`), HTTP Basic Auth with built-in bcrypt, `_redirects` / `410 Gone` rules (`-r`), and an opt-in in-memory full-text search engine (`-S`), both hot-reloadable with `SIGHUP`.
+A small, hardened HTTP/HTTPS static web server written in C, **B**uilt with **Z**ero **O**verhead & **T**racking for serving personal sites and static blogs without dragging a framework or runtime onto a VPS.
 
 ```text
     ____   _____   ____   ______
@@ -19,38 +17,43 @@ It handles TLS 1.2+ (optional OpenSSL, or zero-dependency HTTP-only with `TLS=0`
 Built with Zero Overhead & Tracking
 ```
 
-## Contents
+- [Main Features at a Glance](#main-features-at-a-glance)
+- [Use cases](#use-cases)
+- [Quick Start](#quick-start)
+- [CLI & Configuration Reference](#cli--configuration-reference)
+  - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
+- [Virtual Hosts & SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
+- [Basic Authentication](#basic-authentication)
+- [Static Serving Behavior](#static-serving-behavior)
+- [Full-Text Search Engine](#full-text-search-engine)
+  - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
+  - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
+  - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
+- [Redirects (`_redirects`)](#redirects-_redirects)
+  - [Rule Format \& Strict Validation](#rule-format--strict-validation)
+  - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
+- [Logging and Privacy](#logging-and-privacy)
+  - [Access Logs (`-L`)](#access-logs--l)
+  - [Security \& Privacy Response Headers](#security--privacy-response-headers)
+- [Running Tests & Benchmarks](#running-tests--benchmarks)
+- [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
+- [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
 
-- [BZOT - Built with Zero Overhead \& Tracking](#bzot---built-with-zero-overhead--tracking)
-  - [Contents](#contents)
-  - [Why?](#why)
-  - [Build and Run](#build-and-run)
-    - [Configuration File (`bzot.conf`)](#configuration-file-bzotconf)
-      - [Virtual Hosts \& SNI (`[site <host>]`)](#virtual-hosts--sni-site-host)
-    - [Basic Authentication](#basic-authentication)
-    - [Static Serving Behavior](#static-serving-behavior)
-  - [Full-Text Search Engine](#full-text-search-engine)
-    - [HTTP JSON Endpoint (`-S`)](#http-json-endpoint--s)
-    - [CLI Dry-Run Inspection (`-I` and `-t`)](#cli-dry-run-inspection--i-and--t)
-    - [Hot-Reloading the Index (`SIGHUP`)](#hot-reloading-the-index-sighup)
-    - [Algorithm and Design Approach](#algorithm-and-design-approach)
-  - [Redirects (`_redirects`)](#redirects-_redirects)
-    - [Rule Format \& Strict Validation](#rule-format--strict-validation)
-    - [Request Precedence, Caching, Hiding \& Reload](#request-precedence-caching-hiding--reload)
-  - [Logging and Privacy](#logging-and-privacy)
-    - [Access Logs (`-L`)](#access-logs--l)
-    - [Security \& Privacy Response Headers](#security--privacy-response-headers)
-  - [Running Tests](#running-tests)
-  - [Running as a Service (Ubuntu / systemd + Cloudflare)](#running-as-a-service-ubuntu--systemd--cloudflare)
-  - [Limitations and Design Tradeoffs](#limitations-and-design-tradeoffs)
+## Main Features at a Glance
 
-## Why?
+- **Zero-dependency HTTP / optional HTTPS server** ([Quick Start](#quick-start)): Single small C binary with zero external dependencies when compiled HTTP-only (`TLS=0`), or linked only against OpenSSL (`TLS=1`, default) for TLS 1.2+, mutual TLS (`-a`), conditional caching (`ETag`, `If-None-Match`, `If-Modified-Since`), HTTP `Range` (`206`/`416`), and pre-compressed `.br`/`.gz` serving.
+- **Built-in full-text search (`-S`)** ([Full-Text Search Engine](#full-text-search-engine)): In-memory inverted index over `.html` files with BM25-inspired ranking, title/heading/body weighting, Latin-1 accent folding, prefix matching, and JSON snippets at `/search?q=...`, hot-reloadable via `SIGHUP` and inspectable offline via `-I -t`.
+- **Static `_redirects` and `410 Gone` (`-r`)** ([Redirects (`_redirects`)](#redirects-_redirects)): Netlify-style redirect rules (`301`/`302`/`307`/`308`, exact paths, `/*` `:splat` wildcards, query preservation, external targets) and `410 Gone` (with optional custom `410.html`), strictly validated at startup, hidden over HTTP, hot-reloadable via `SIGHUP`, and testable offline via `-I -t`.
+- **Virtual hosts, SNI, and `bzot.conf` (`-f`)** ([Virtual Hosts & SNI](#virtual-hosts--sni-site-host)): Serve multiple independent sites and domain-level redirects from one INI file with per-site docroots, search, redirects, Basic Auth, and TLS/mTLS certificates, rejecting unknown or mismatched `Host:` / SNI requests with `421 Misdirected Request`.
+- **Security and privacy by default** ([Logging and Privacy](#logging-and-privacy)): Built-in bcrypt HTTP Basic Auth (`-A` / `-P`), strict path-traversal and symlink confinement, dotfile hiding, privilege dropping (`-u`), default `/24`-anonymized IPv4 access logs (`-L anon`), and hardened security/privacy headers on every response.
 
-`bzot` started in 2018 as an excuse to write C again and see how far a scratch-built network server could go. HTTP is an ideal playground for that: easy to start, endlessly deep once you deal with real edge cases, and trivial to test against real browsers and proxies.
+## Use cases
 
-Over time it grew past the toy phase into something actually worth running in production: small enough to read in an afternoon, strict about security defaults, and focused on doing a few things well.
+- **Static sites with real search, minus the bloat**: Avoid shipping heavy client-side JS search indexes or running an extra search daemon; `bzot` serves your static site and answers `/search?q=...` straight from memory.
+- **Single-binary VPS hosting**: No containers, runtime stacks, or complex server configs. Deploy one small binary (and an optional `bzot.conf`) on a minimal VPS or behind Cloudflare with mTLS, reload cleanly with `SIGHUP`, and move on.
+- **Auditable and privacy-first**: Small enough to read end-to-end, hardened out of the box (strict confinement, no framing, anonymized `/24` logs, zero tracking or telemetry).
 
-## Build and Run
+## Quick Start
 
 TLS support (OpenSSL) is enabled by default (`TLS=1`), which requires OpenSSL development headers:
 
@@ -70,11 +73,17 @@ To build a zero-dependency HTTP-only binary without OpenSSL:
 make clean && make TLS=0
 ```
 
-Run with HTTPS (TLS 1.2+):
+Run with HTTPS (TLS 1.2+), or load everything from `bzot.conf`:
 
 ```sh
 ./bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -u www-data
+./bzot -f /etc/bzot/bzot.conf
 ```
+
+Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
+
+<details>
+<summary><strong>Local HTTPS testing with self-signed certificates or <code>mkcert</code></strong></summary>
 
 To test HTTPS locally with a self-signed certificate:
 
@@ -87,7 +96,7 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 curl -k https://127.0.0.1:8443/
 ```
 
-To avoid browser certificate warnings (`ERR_CERT_AUTHORITY_INVALID`) during local testing, use [`mkcert`](https://github.com/FiloSottile/mkcert) to install a local trusted CA and generate a browser-trusted cert for `localhost`:
+To avoid browser certificate warnings (`ERR_CERT_AUTHORITY_INVALID`), use [`mkcert`](https://github.com/FiloSottile/mkcert) to install a local trusted CA for `localhost`:
 
 ```sh
 brew install mkcert
@@ -96,30 +105,44 @@ mkcert -cert-file /tmp/bzot-cert.pem -key-file /tmp/bzot-key.pem localhost 127.0
 ./bzot -p 8443 -d /path/to/site -c /tmp/bzot-cert.pem -k /tmp/bzot-key.pem
 ```
 
-CLI options:
+</details>
 
-- `-f <file>`: Load `[server]` and optional `[site]` settings from an INI configuration file
-- `-p <port>`: Port to listen on (default: `8081`)
-- `-d <docroot>`: Directory to serve static files from (default: `.`)
-- `-b <bind_addr>`: IPv4 address to bind to (default: `127.0.0.1`)
-- `-s <server_id>`: `Server` header value, or `""` to omit it (default: `bzot/1.0.0`)
-- `-c <cert.pem>`: TLS certificate chain file in PEM format (enables HTTPS)
-- `-k <key.pem>`: TLS private key file in PEM format (required with `-c`)
-- `-a <ca.pem>`: Require TLS client certificates signed by this CA (mutual TLS, e.g. Cloudflare Authenticated Origin Pulls)
-- `-A <auth_file>`: Enable HTTP Basic Auth using an `htpasswd`-format bcrypt file
-- `-R <realm>`: HTTP Basic Auth realm (default: `Restricted`, requires `-A`)
-- `-P <user>`: Generate a bcrypt hash (`$2y$10$...`) for `<user>` and write/update the `-A` file (or print `user:hash` to stdout if `-A` is omitted)
-- `-u <user>`: Drop root privileges to this user after binding the socket and loading TLS keys (required when started as `root`)
-- `-S`: Enable the built-in in-memory full-text search endpoint (`/search`)
-- `-r <file>`: Load URL redirect and `410 Gone` rules from `<file>`
-- `-I`: Dry-run inspection for `-f <conf>`, `-d <docroot>`, and/or `-r <file>`, showing full resolved paths, checking accessibility, printing stats, and exiting without binding a socket
-- `-t <input>`: Run a one-shot test during `-I` inspection (a search query for `-d`/`-S`, a URL path with optional `?query` for `-r`, or a full `http(s)://host/path?query` URL when `[site]` virtual hosts are defined; requires `-I`)
-- `-Z`: Disable serving pre-compressed `.br` / `.gz` static files
-- `-L <mode>`: Access log mode: `anon` (default, `/24` IPv4 mask), `errors` (`4xx`/`5xx` only, `/24` mask), `none` (disable access logs), or `full` (raw peer IP)
-- `-v`: Print version and exit
-- `-h`: Show usage help
+To install or uninstall system-wide (defaults to `/usr/local/bin/bzot`, override with `PREFIX=...`), or clean build artifacts:
 
-Stop the server cleanly with `Ctrl+C` (`SIGINT`) or `SIGTERM`.
+```sh
+sudo make install
+sudo make uninstall
+make clean
+```
+
+## CLI & Configuration Reference
+
+| Flag | `bzot.conf` key | Scope | Default / Description |
+| :--- | :--- | :--- | :--- |
+| `-f <file>` | `-` | CLI | Load `[server]` and optional `[site]` settings from an INI config file |
+| `-b <addr>` | `bind` | `[server]` | IPv4 address to bind to (default: `127.0.0.1`) |
+| `-p <port>` | `port` | `[server]` | Port to listen on (default: `8081`) |
+| `-u <user>` | `user` | `[server]` | Drop root privileges to this user after binding socket and loading TLS keys (required when `root`) |
+| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.0.0`) |
+| `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 mask), `errors`, `none`, or `full` |
+| `-c <cert.pem>` | `tls_cert` | `[server]` / `[site]` | TLS certificate chain in PEM format (enables HTTPS) |
+| `-k <key.pem>` | `tls_key` | `[server]` / `[site]` | TLS private key in PEM format (required with `-c` / `tls_cert`) |
+| `-a <ca.pem>` | `tls_client_ca` | `[server]` / `[site]` | Require TLS client certificates signed by this CA (mutual TLS) |
+| `-d <dir>` | `docroot` | `[site]`* | Directory to serve static files from (default: `.`) |
+| `-S` | `search` | `[site]`* | Enable built-in in-memory full-text search endpoint (`/search`; `true`/`false`) |
+| `-r <file>` | `redirects` | `[site]`* | Load URL redirect and `410 Gone` rules from `<file>` |
+| `-A <file>` | `auth_file` | `[site]`* | Enable HTTP Basic Auth using an `htpasswd`-format bcrypt file |
+| `-R <realm>` | `auth_realm` | `[site]`* | HTTP Basic Auth realm (default: `Restricted`, requires `-A` / `auth_file`) |
+| `-Z` | `precompressed` | `[site]`* | Disable serving pre-compressed `.br` / `.gz` files (`false` in config; enabled by default) |
+| `-` | `redirect` | `[site]` | Domain-level redirect target URL (`http(s)://...`, instead of `docroot`) |
+| `-` | `redirect_status` | `[site]` | Domain-level redirect HTTP status (`301`, `302`, `307`, `308`; default: `301`) |
+| `-P <user>` | `-` | CLI | Generate a bcrypt hash (`$2y$10$...`) and write/update `-A` (or print `user:hash` to stdout) |
+| `-I` | `-` | CLI | Dry-run inspection for `-f`, `-d`, and/or `-r`: print resolved paths/stats and exit |
+| `-t <input>` | `-` | CLI | One-shot test during `-I` (query for `-d`/`-S`, path for `-r`, or `http(s)://host/path?query` for vhosts) |
+| `-v` | `-` | CLI | Print version and exit |
+| `-h` | `-` | CLI | Show usage help |
+
+*\* In single-site mode (no `[site]` sections), `[site]` keys may be placed in `[server]` or passed via CLI flags. When any `[site]` section is present, site-scoped keys in `[server]` and site-scoped CLI flags are rejected.*
 
 ### Configuration File (`bzot.conf`)
 
@@ -152,7 +175,7 @@ Syntax, paths, and precedence rules:
 - **`-P` and `-I` interaction**: `-f` cannot be combined with `-P` (`bzot -P` only accepts `-A`). Run `./bzot -f /etc/bzot/bzot.conf -I` (optionally with `-t <input>`) to validate `bzot.conf` offline, print every resolved absolute path, verify every configured file is readable, and inspect the search index or `_redirects` rules.
 - **Security & reload**: Opened via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (symlinks rejected, `64 KiB` max size) before privilege drop (`-u`), hidden over HTTP (`404` for root `/bzot.conf` and the canonical `-f` path), and not reloaded on `SIGHUP` (though `SIGHUP` still reloads `search` and `redirects` configured by it).
 
-#### Virtual Hosts & SNI (`[site <host>]`)
+## Virtual Hosts & SNI (`[site <host>]`)
 
 To serve multiple domains (or redirect one domain to another) from a single `bzot` process, add one or more `[site <host> ...]` sections after `[server]`:
 
@@ -165,14 +188,14 @@ tls_cert  = /etc/bzot/wildcard.pem
 tls_key   = /etc/bzot/wildcard.key
 log       = anon
 
-[site cica.li www.cica.li]
-redirect        = https://claudio.cica.li
+[site example.com www.example.com]
+redirect        = https://blog.example.com
 redirect_status = 301
 
-[site claudio.cica.li]
-docroot   = /var/www/claudio
+[site blog.example.com]
+docroot   = /var/www/blog
 search    = true
-redirects = /var/www/claudio/_redirects
+redirects = /var/www/blog/_redirects
 
 [site notes.example.com]
 docroot       = /var/www/notes
@@ -190,9 +213,9 @@ Virtual host rules:
 - **Fail-closed alien hosts (`421`)**: Defining `[site]` sections enables an explicit allowlist: unmatched `Host:` headers and HTTP/1.0 requests without `Host:` return `421 Misdirected Request`.
 - **Domain-level redirects**: A `[site]` can set `redirect = http(s)://...` (and optional `redirect_status` `301`, `302`, `307`, or `308`, default `301`) instead of `docroot`, forwarding the request path and query string directly (`https://target/path?query`).
 - **TLS & SNI**: Every `[site]` inherits `[server]` `tls_cert`/`tls_key`/`tls_client_ca` unless it overrides them, and all sites must either use HTTPS or HTTP together (no mixed HTTP/HTTPS). When TLS is enabled in virtual-host mode, OpenSSL selects the certificate and optional client CA (`mTLS`) from TLS SNI, aborts unknown or missing SNI names, and rejects any mismatch between TLS SNI and the HTTP `Host:` header with `421 Misdirected Request`.
-- **`SIGHUP` & dry-run `-I -t`**: `SIGHUP` reloads `search` indexes and `_redirects` rules independently for each static site. Run `./bzot -f bzot.conf -I -t https://claudio.cica.li/search?q=bzot` to validate all sites and test live routing offline.
+- **`SIGHUP` & dry-run `-I -t`**: `SIGHUP` reloads `search` indexes and `_redirects` rules independently for each static site. Run `./bzot -f bzot.conf -I -t https://blog.example.com/search?q=bzot` to validate all sites and test live routing offline.
 
-### Basic Authentication
+## Basic Authentication
 
 `bzot` supports HTTP Basic Authentication (`RFC 7617`) using standard Apache `htpasswd` bcrypt files (`$2y$`, `$2b$`, `$2a$`), compatible with `htpasswd -B` and `nginx`.
 
@@ -219,14 +242,14 @@ Security notes:
 - Authenticated responses (`401`, `200`, `304`) emit `Cache-Control: private, no-store` so shared proxies and CDNs never cache protected content.
 - Credentials are verified in constant time (with a dummy bcrypt check on unknown users to prevent user enumeration).
 
-### Static Serving Behavior
+## Static Serving Behavior
 
 - Supports `GET` and `HEAD` (`405 Method Not Allowed` for other methods).
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
 - Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects`, root `/bzot.conf`, and the canonical `-r`/`-f` files (`404 Not Found`); `/.well-known/` is still served.
 - Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
-- Sends `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'` (pages cannot be embedded in an `<iframe>`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: browsing-topics=()` on every response.
+- Sends strict clickjacking, MIME-sniffing, referrer, and privacy headers on every response (see [Security & Privacy Response Headers](#security--privacy-response-headers)).
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
 - Serves `<docroot>/404.html` on missing files (`404`) and `<docroot>/410.html` on `410 Gone` rules when present, otherwise plain-text responses.
 - Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, weak `ETag` (`W/"<ino>-<size>-<mtime>[-br|-gz]"`), and `Cache-Control`, returning `304 Not Modified` on `If-None-Match` (taking precedence over `If-Modified-Since` per RFC 9110) or `If-Modified-Since`.
@@ -234,19 +257,6 @@ Security notes:
 - Automatically serves pre-compressed `<file>.br` or `<file>.gz` companions (preferring `br` over `gzip` when `Accept-Encoding` permits, respecting `q=0` exclusions) while keeping the original `Content-Type`, setting `Content-Encoding` + `Vary: Accept-Encoding`, and assigning distinct weak `ETag` suffixes (`-br`/`-gz`). Pre-compressed serving skips symlinks (`O_NOFOLLOW`), skips stale `.br`/`.gz` files whose `mtime` is older than the uncompressed source file, is bypassed when `Range:` is present (so byte offsets always address the uncompressed file), and can be disabled with `-Z`.
 - Requires a single valid `Host` header on HTTP/1.1 requests and accepts both origin-form (`/path`) and absolute-form (`http(s)://host/path`) request targets.
 - Streams files in 16 KiB chunks over plain TCP or TLS.
-
-To install or uninstall system-wide (defaults to `/usr/local/bin/bzot`, override with `PREFIX=...`):
-
-```sh
-sudo make install
-sudo make uninstall
-```
-
-To remove build artifacts:
-
-```sh
-make clean
-```
 
 ## Full-Text Search Engine
 
@@ -326,9 +336,10 @@ kill -HUP $(pidof bzot)
 sudo systemctl reload bzot
 ```
 
-`SIGHUP` sets an async-signal-safe flag in the parent process, which rebuilds the index between `poll()`/`accept()` cycles and swaps it atomically for subsequent forked workers. If the rebuild fails (for example, if the document root is temporarily inaccessible), `bzot` logs an error to `stderr` and keeps serving the previous index. When `-S` is not enabled, `SIGHUP` is safely ignored.
+`SIGHUP` sets an async-signal-safe flag in the parent process, which rebuilds the index between `poll()`/`accept()` cycles and swaps it atomically for subsequent forked workers. If the rebuild fails (for example, if the document root is temporarily inaccessible), `bzot` logs an error to `stderr` and keeps serving the previous index. When neither `-S` nor `-r` is enabled, `SIGHUP` is safely ignored.
 
-### Algorithm and Design Approach
+<details>
+<summary><strong>Algorithm and Design Approach (HTML extraction, BM25 ranking &amp; resource caps)</strong></summary>
 
 1. **Copy-on-Write In-Memory Inverted Index**:
    When `-S` is enabled, the parent process crawls the document root once at startup (after dropping privileges with `-u` and before entering the `accept()`/`fork()` loop). Because forked workers only read the index, the OS shares its physical memory pages across all worker processes via Copy-on-Write with zero per-request disk I/O or lock contention.
@@ -359,6 +370,8 @@ sudo systemctl reload bzot
    - Generates a ~160-byte plain-text snippet from extracted `<body>` text centered around the first matching body word (or starting from byte `0` for title-only matches), snapped cleanly to UTF-8 codepoint and word boundaries with `...` ellipses when trimmed.
 7. **Protective Resource Caps**:
    - Maximum `65536` discovered files, `4096` indexed documents, `2 MiB` per `.html` file, `64 MiB` total extracted text RAM budget, directory recursion depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`. Warnings are printed to `stderr` whenever files or pages are skipped by any cap.
+
+</details>
 
 ## Redirects (`_redirects`)
 
@@ -431,13 +444,13 @@ By design, `bzot` never logs `User-Agent`, `Referer`, cookies, `Authorization` h
 ```text
 2026-12-03T17:30:00Z 203.0.113.0 200 GET /posts/hello/
 # In virtual-host mode:
-2026-12-03T17:30:00Z 203.0.113.0 claudio.cica.li 200 GET /posts/hello/
+2026-12-03T17:30:00Z 203.0.113.0 blog.example.com 200 GET /posts/hello/
 ```
 
 Choose how client IPs and events are logged with `-L <mode>`:
 
 - **`anon` (default)**: Logs all requests with the last IPv4 octet zeroed (`/24` subnet mask, e.g. `203.0.113.42` -> `203.0.113.0`) so you retain traffic health and `404` visibility without storing identifying IPs.
-- **`errors`**: Logs only `4xx`/`5xx` responses (`400`, `401`, `403`, `404`, `410`, `416`, `431`, `5xx`), using the same `/24` IPv4 mask while staying silent for normal `200`/`304`/`3xx` traffic.
+- **`errors`**: Logs only `4xx`/`5xx` responses (`400`, `401`, `403`, `404`, `410`, `416`, `421`, `431`, `5xx`), using the same `/24` IPv4 mask while staying silent for normal `200`/`304`/`3xx` traffic.
 - **`none`**: Disables all per-request access logs (and per-connection timeout lines); only startup, reload, and error diagnostics remain.
 - **`full`**: Logs the raw peer IP (`203.0.113.42`) when needed for debugging or tools like `fail2ban`.
 
@@ -460,7 +473,7 @@ Every response (`200`, `206`, `3xx`, `4xx`, `503`) includes five fixed hardening
 - **`X-Frame-Options: DENY` & `Content-Security-Policy: frame-ancestors 'none'`**: Prevents your site from being embedded inside third-party `<iframe>`s (clickjacking protection). Side effect: legitimate cross-site `<iframe>` embeds of your pages are also blocked.
 - **`X-Content-Type-Options: nosniff`**: Prevents browsers from MIME-sniffing static files into executable types.
 
-## Running Tests
+## Running Tests & Benchmarks
 
 The test suite includes C unit tests (`tests/test_unit.c`) and Python integration tests (`tests/test_server.py`, covering both HTTP and HTTPS using only the Python 3 standard library + `openssl` CLI):
 
@@ -503,7 +516,7 @@ After=network.target
 Type=simple
 User=www-data
 Group=www-data
-ExecStart=/usr/local/bin/bzot -b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key
+ExecStart=/usr/local/bin/bzot -f /etc/bzot/bzot.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
@@ -523,22 +536,25 @@ sudo systemctl status bzot
 journalctl -u bzot -f
 ```
 
-Add `-S` to `ExecStart` to enable `/search` and/or `-r /path/to/_redirects` to enable redirects, or pass `-f /etc/bzot/bzot.conf` instead of a long CLI flag list, and run `sudo systemctl reload bzot` after deploying updates to trigger a zero-downtime `SIGHUP` reload of the search index and redirect rules.
+For simpler single-site setups, you can replace `-f /etc/bzot/bzot.conf` in `ExecStart` with direct CLI flags (such as `-b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -S`). Run `sudo systemctl reload bzot` after deploying site updates to trigger a zero-downtime `SIGHUP` reload of search indexes and redirect rules.
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
-On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners.
+On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners.
 
 ## Limitations and Design Tradeoffs
 
 `bzot` keeps its codebase small and auditable by making deliberate scope tradeoffs. If you outgrow any of these, put Cloudflare or a reverse proxy (`nginx`, `caddy`) in front of `bzot` or switch to one directly.
+
+<details>
+<summary><strong>Detailed limits and design tradeoffs</strong></summary>
 
 - **Process model (`fork()` per connection, `MAX_WORKERS = 64`)**:
   Each accepted connection forks a child process, giving strict per-connection isolation and zero-lock Copy-on-Write sharing for `-S` and `-r`, at the cost of `fork()` overhead (~1,600 to 2,200 req/s in local HTTP benchmarks) and a hard cap of `64` concurrent workers (`503 Service Unavailable` over HTTP when full; closed before handshake over TLS). It is not meant for thousands of concurrent idle/slow connections or WebSockets.
 - **HTTP protocol & networking**:
   - Speaks HTTP/1.1 with `Connection: close` only (no HTTP Keep-Alive, HTTP/2, or HTTP/3).
   - Listens on IPv4 only (`AF_INET`); no IPv6 listener yet.
-  - Supports `GET` and `HEAD` static serving only (`405` otherwise); no virtual hosting / SNI, CGI/FastCGI, or dynamic upstreams.
+  - Supports `GET` and `HEAD` static serving only (`405` otherwise); no CGI/FastCGI or dynamic upstreams.
   - No multi-range responses (`multipart/byteranges`; multi-range `Range:` headers fall back to `200 OK`) and no on-the-fly compression (only pre-compressed `<file>.br` and `<file>.gz` companions on disk are served).
   - Security headers (`X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`) are always sent and cannot be toggled off, so served pages cannot be framed.
   - Fixed request limits: `8 KiB` max request headers (`431`), `2048`-byte max path/query, `10 s` handshake+header deadline, and `300 s` response deadline.
@@ -555,3 +571,5 @@ On Hetzner's firewall (or `ufw`), restrict inbound TCP port `443` to [Cloudflare
 - **Operations & portability**:
   - Foreground logging to `stdout`/`stderr` only (no built-in log rotation, JSON access logs, or `X-Forwarded-For` parsing; rely on `systemd`/`journald`).
   - Targets POSIX / Unix-like operating systems (Linux and macOS).
+
+</details>
