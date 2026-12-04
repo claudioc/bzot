@@ -123,7 +123,7 @@ make clean
 | `-b <addr>` | `bind` | `[server]` | IPv4 address to bind to (default: `127.0.0.1`) |
 | `-p <port>` | `port` | `[server]` | Port to listen on (default: `8081`) |
 | `-u <user>` | `user` | `[server]` | Drop root privileges to this user after binding socket and loading TLS keys (required when `root`) |
-| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.0.0`) |
+| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.0.1`) |
 | `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 mask), `errors`, `none`, or `full` |
 | `-c <cert.pem>` | `tls_cert` | `[server]` / `[site]` | TLS certificate chain in PEM format (enables HTTPS) |
 | `-k <key.pem>` | `tls_key` | `[server]` / `[site]` | TLS private key in PEM format (required with `-c` / `tls_cert`) |
@@ -239,15 +239,15 @@ Security notes:
 
 - Always serve Basic Auth over HTTPS (`-c`/`-k` or a TLS-terminating reverse proxy), since Basic Auth sends base64-encoded credentials on every request.
 - `bzot` loads the `-A` file before dropping privileges (`-u`), so `/etc/bzot/htpasswd` can remain `chmod 600` owned by `root`.
-- Authenticated responses (`401`, `200`, `304`) emit `Cache-Control: private, no-store` so shared proxies and CDNs never cache protected content.
-- Credentials are verified in constant time (with a dummy bcrypt check on unknown users to prevent user enumeration).
+- Authenticated responses (`401`, `200`, `304`, `404`, `410`) emit `Cache-Control: private, no-store` so shared proxies and CDNs never cache protected content.
+- Credentials are verified in constant time (with a dummy bcrypt check on unknown users to prevent user enumeration); `bzot` logs a startup warning if an `htpasswd` entry uses high bcrypt cost (`>= 13`).
 
 ## Static Serving Behavior
 
 - Supports `GET` and `HEAD` (`405 Method Not Allowed` for other methods).
 - Serves `index.html` automatically for directories and redirects `/dir` to `/dir/` (`301 Moved Permanently`).
 - Protects against path traversal and symlinks escaping the document root (`403 Forbidden`).
-- Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects`, root `/bzot.conf`, and the canonical `-r`/`-f` files (`404 Not Found`); `/.well-known/` is still served.
+- Hides dotfiles and dot-directories such as `.git/` or `.env`, as well as root `/_redirects`, root `/bzot.conf`, and any configured `-f`, `-r`, `-A`, `-c`, `-k`, or `-a` files (`404 Not Found`); `/.well-known/` is still served.
 - Directory redirects always point to a same-origin, percent-encoded path (`//dir` never becomes a protocol-relative redirect) and keep the query string.
 - Sends strict clickjacking, MIME-sniffing, referrer, and privacy headers on every response (see [Security & Privacy Response Headers](#security--privacy-response-headers)).
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.

@@ -576,12 +576,16 @@ typedef struct {
   char redirects_real[PATH_MAX];
   redirect_table_t *redirects;
   const char *auth_file;
+  char auth_real[PATH_MAX];
   const char *auth_realm;
   auth_store_t *auth_store;
   bool allow_precompressed;
   const char *tls_cert;
+  char tls_cert_real[PATH_MAX];
   const char *tls_key;
+  char tls_key_real[PATH_MAX];
   const char *tls_client_ca;
+  char tls_client_ca_real[PATH_MAX];
   search_index_t *search_idx;
 } site_runtime_t;
 
@@ -613,6 +617,44 @@ static const site_runtime_t *find_site_for_host(const site_runtime_t *sites,
     }
   }
   return NULL;
+}
+
+/* Resolves an optional configured file path via realpath() so it can be hidden over HTTP. */
+static bool resolve_protected_path(const char *label, const char *path, char out_real[PATH_MAX]) {
+  out_real[0] = '\0';
+  if (path == NULL) {
+    return true;
+  }
+  if (realpath(path, out_real) == NULL) {
+    fprintf(stderr, "Failed to resolve %s '%s': %s\n", label, path, strerror(errno));
+    return false;
+  }
+  return true;
+}
+
+/*
+ * Returns true if resolved_path matches the canonical path of the -f config
+ * file or any site's redirects, Basic Auth, or TLS key/cert/CA files, so
+ * sensitive runtime files placed inside <docroot> are never served over HTTP.
+ */
+static bool is_protected_runtime_path(const char *resolved_path,
+                                      const char *config_real,
+                                      const site_runtime_t *sites,
+                                      size_t site_count) {
+  if (config_real != NULL && config_real[0] != '\0' && strcmp(resolved_path, config_real) == 0) {
+    return true;
+  }
+  for (size_t i = 0; i < site_count; i++) {
+    const site_runtime_t *s = &sites[i];
+    if ((s->redirects_real[0] != '\0' && strcmp(resolved_path, s->redirects_real) == 0) ||
+        (s->auth_real[0] != '\0' && strcmp(resolved_path, s->auth_real) == 0) ||
+        (s->tls_cert_real[0] != '\0' && strcmp(resolved_path, s->tls_cert_real) == 0) ||
+        (s->tls_key_real[0] != '\0' && strcmp(resolved_path, s->tls_key_real) == 0) ||
+        (s->tls_client_ca_real[0] != '\0' && strcmp(resolved_path, s->tls_client_ca_real) == 0)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /* Parses and clamps /search?q=...&limit=... query parameters for HTTP and -I -t. */
@@ -1201,13 +1243,13 @@ static int handle_search_request(net_conn_t *conn,
   char qbuf[HTTP_MAX_PATH];
   size_t limit = SEARCH_DEFAULT_LIMIT;
   if (!parse_search_query_params(req->query, qbuf, sizeof(qbuf), &limit)) {
-    http_send_error(conn, 400, NULL, is_head, server_header);
+    http_send_error(conn, 400, NULL, is_head, server_header, is_private);
     return 400;
   }
 
   search_results_t results;
   if (search_query(search_idx, qbuf, limit, &results) != 0) {
-    http_send_error(conn, 500, NULL, is_head, server_header);
+    http_send_error(conn, 500, NULL, is_head, server_header, is_private);
     return 500;
   }
 
@@ -1248,6 +1290,7 @@ static void handle_connection(int sockfd,
   char buffer[MAX_REQUEST_SIZE + 1];
   size_t total_read = 0;
   bool headers_complete = false;
+  bool null_byte_seen = false;
 
   while (total_read < MAX_REQUEST_SIZE) {
     ssize_t n = net_conn_read(&conn, buffer + total_read, MAX_REQUEST_SIZE - total_read);
@@ -1255,11 +1298,22 @@ static void handle_connection(int sockfd,
       break;
     }
 
+    size_t prev_read = total_read;
     total_read += (size_t)n;
     buffer[total_read] = '\0';
 
-    if (strstr(buffer, "\r\n\r\n") != NULL) {
+    /*
+     * Scan only across the newly read boundary (O(N) total). Check for CRLFCRLF
+     * first so trailing bytes after headers are ignored; if CRLFCRLF was not
+     * reached, reject any embedded NUL byte immediately instead of stalling 10s.
+     */
+    size_t scan_off = (prev_read >= 3) ? (prev_read - 3) : 0;
+    if (strstr(buffer + scan_off, "\r\n\r\n") != NULL) {
       headers_complete = true;
+      break;
+    }
+    if (memchr(buffer + prev_read, '\0', (size_t)n) != NULL) {
+      null_byte_seen = true;
       break;
     }
   }
@@ -1273,8 +1327,11 @@ static void handle_connection(int sockfd,
   const char *log_host = vhost_mode ? "-" : NULL;
 
   if (!headers_complete) {
-    if (total_read == MAX_REQUEST_SIZE) {
-      http_send_error(&conn, 431, NULL, false, server_header);
+    if (null_byte_seen) {
+      http_send_error(&conn, 400, NULL, false, server_header, false);
+      access_log(log_mode, client_ip, log_host, 400, NULL, NULL);
+    } else if (total_read == MAX_REQUEST_SIZE) {
+      http_send_error(&conn, 431, NULL, false, server_header, false);
       access_log(log_mode, client_ip, log_host, 431, NULL, NULL);
       if (conn.tls == NULL) {
         shutdown(sockfd, SHUT_WR);
@@ -1299,7 +1356,7 @@ static void handle_connection(int sockfd,
   mem_secure_zero(buffer, total_read);
   if (parse_err != 0) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
-    http_send_error(&conn, parse_err, NULL, false, server_header);
+    http_send_error(&conn, parse_err, NULL, false, server_header, false);
     access_log(log_mode, client_ip, log_host, parse_err, NULL, NULL);
     net_conn_close(&conn);
     return;
@@ -1313,7 +1370,7 @@ static void handle_connection(int sockfd,
   if (vhost_mode) {
     if (!config_normalize_host(req.host, norm_host, sizeof(norm_host), true)) {
       mem_secure_zero(req.authorization, sizeof(req.authorization));
-      http_send_error(&conn, 421, NULL, is_head, server_header);
+      http_send_error(&conn, 421, NULL, is_head, server_header, false);
       access_log(log_mode, client_ip, "-", 421, method_str, req.path);
       net_conn_close(&conn);
       return;
@@ -1324,7 +1381,7 @@ static void handle_connection(int sockfd,
       const char *sni = tls_conn_servername(conn.tls);
       if (sni == NULL || strcmp(sni, norm_host) != 0) {
         mem_secure_zero(req.authorization, sizeof(req.authorization));
-        http_send_error(&conn, 421, NULL, is_head, server_header);
+        http_send_error(&conn, 421, NULL, is_head, server_header, false);
         access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
         net_conn_close(&conn);
         return;
@@ -1334,7 +1391,7 @@ static void handle_connection(int sockfd,
     site = find_site_for_host(sites, site_count, norm_host);
     if (site == NULL) {
       mem_secure_zero(req.authorization, sizeof(req.authorization));
-      http_send_error(&conn, 421, NULL, is_head, server_header);
+      http_send_error(&conn, 421, NULL, is_head, server_header, false);
       access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
       net_conn_close(&conn);
       return;
@@ -1350,7 +1407,7 @@ static void handle_connection(int sockfd,
       http_send_redirect(&conn, out_status, location, server_header, false);
     } else {
       out_status = 400;
-      http_send_error(&conn, out_status, NULL, is_head, server_header);
+      http_send_error(&conn, out_status, NULL, is_head, server_header, false);
     }
     access_log(log_mode, client_ip, log_host, out_status, method_str, req.path);
     net_conn_close(&conn);
@@ -1358,7 +1415,8 @@ static void handle_connection(int sockfd,
   }
 
   /* Verify Basic Auth before path resolution so unauthenticated callers cannot probe paths */
-  if (site->auth_store != NULL && !auth_verify_header(site->auth_store, req.authorization)) {
+  bool is_private = (site->auth_store != NULL);
+  if (is_private && !auth_verify_header(site->auth_store, req.authorization)) {
     mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_unauthorized(&conn, site->auth_realm, is_head, server_header);
     access_log(log_mode, client_ip, log_host, 401, method_str, req.path);
@@ -1373,18 +1431,16 @@ static void handle_connection(int sockfd,
         site->redirects, req.path, req.query[0] != '\0' ? req.query : NULL, &rmatch);
     if (rrc == 1) {
       if (rmatch.status == 410) {
-        http_send_gone(
-            &conn, site->docroot_real, is_head, server_header, site->auth_store != NULL);
+        http_send_gone(&conn, site->docroot_real, is_head, server_header, is_private);
       } else {
-        http_send_redirect(
-            &conn, rmatch.status, rmatch.location, server_header, site->auth_store != NULL);
+        http_send_redirect(&conn, rmatch.status, rmatch.location, server_header, is_private);
       }
       access_log(log_mode, client_ip, log_host, rmatch.status, method_str, req.path);
       net_conn_close(&conn);
       return;
     }
     if (rrc < 0) {
-      http_send_error(&conn, 400, NULL, is_head, server_header);
+      http_send_error(&conn, 400, NULL, is_head, server_header, is_private);
       access_log(log_mode, client_ip, log_host, 400, method_str, req.path);
       net_conn_close(&conn);
       return;
@@ -1392,8 +1448,7 @@ static void handle_connection(int sockfd,
   }
 
   if (site->search_idx != NULL && strcmp(req.path, "/search") == 0) {
-    int status =
-        handle_search_request(&conn, &req, site->search_idx, server_header, site->auth_store != NULL);
+    int status = handle_search_request(&conn, &req, site->search_idx, server_header, is_private);
     access_log(log_mode, client_ip, log_host, status, method_str, req.path);
     net_conn_close(&conn);
     return;
@@ -1407,28 +1462,21 @@ static void handle_connection(int sockfd,
   if (status == 301 && needs_redirect) {
     char location[HTTP_MAX_LOCATION];
     if (http_build_location(req.path, req.query, location, sizeof(location)) == 0) {
-      http_send_redirect(&conn, 301, location, server_header, site->auth_store != NULL);
+      http_send_redirect(&conn, 301, location, server_header, is_private);
     } else {
       status = 400;
-      http_send_error(&conn, status, NULL, is_head, server_header);
+      http_send_error(&conn, status, NULL, is_head, server_header, is_private);
     }
   } else if (status == 200) {
-    bool is_protected_file =
-        (config_real != NULL && config_real[0] != '\0' && strcmp(resolved_path, config_real) == 0);
-    for (size_t i = 0; !is_protected_file && i < site_count; i++) {
-      if (sites[i].redirects_real[0] != '\0' && strcmp(resolved_path, sites[i].redirects_real) == 0) {
-        is_protected_file = true;
-      }
-    }
-    if (is_protected_file) {
+    if (is_protected_runtime_path(resolved_path, config_real, sites, site_count)) {
       status = 404;
-      http_send_error(&conn, status, site->docroot_real, is_head, server_header);
+      http_send_error(&conn, status, site->docroot_real, is_head, server_header, is_private);
     } else {
       status = http_serve_file(
-          &conn, resolved_path, &req, server_header, site->auth_store != NULL, site->allow_precompressed);
+          &conn, resolved_path, &req, server_header, is_private, site->allow_precompressed);
     }
   } else {
-    http_send_error(&conn, status, site->docroot_real, is_head, server_header);
+    http_send_error(&conn, status, site->docroot_real, is_head, server_header, is_private);
   }
 
   access_log(log_mode, client_ip, log_host, status, method_str, req.path);
@@ -1813,11 +1861,19 @@ int main(int argc, char **argv) {
   }
 
   for (size_t i = 0; i < site_count; i++) {
-    if (!sites[i].is_redirect && sites[i].auth_file != NULL) {
-      sites[i].auth_store = auth_load(sites[i].auth_file);
-      if (sites[i].auth_store == NULL) {
+    site_runtime_t *s = &sites[i];
+    if (!s->is_redirect && s->auth_file != NULL) {
+      s->auth_store = auth_load(s->auth_file);
+      if (s->auth_store == NULL) {
         goto cleanup;
       }
+    }
+    /* Resolve canonical paths before dropping root so they can be hidden over HTTP. */
+    if (!resolve_protected_path("tls_cert", s->tls_cert, s->tls_cert_real) ||
+        !resolve_protected_path("tls_key", s->tls_key, s->tls_key_real) ||
+        !resolve_protected_path("tls_client_ca", s->tls_client_ca, s->tls_client_ca_real) ||
+        (!s->is_redirect && !resolve_protected_path("auth_file", s->auth_file, s->auth_real))) {
+      goto cleanup;
     }
   }
 
@@ -2061,7 +2117,7 @@ int main(int argc, char **argv) {
       if (tls_ctx == NULL) {
         net_conn_t busy_conn = {.fd = client_sockfd, .tls = NULL};
         net_set_timeouts(client_sockfd, 2);
-        http_send_error(&busy_conn, 503, NULL, false, server_header);
+        http_send_error(&busy_conn, 503, NULL, false, server_header, false);
       }
       access_log(cfg.log_mode, client_ip, vhost_mode ? "-" : NULL, 503, NULL, NULL);
       close(client_sockfd);

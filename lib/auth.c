@@ -20,9 +20,11 @@
  */
 #include "auth.h"
 #include "bcrypt.h"
+#include "fs.h"
 #include "mem.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,8 @@
 
 #define AUTH_MAX_ENTRIES 1024
 #define AUTH_MAX_LINE_LEN 2048
+#define AUTH_MAX_FILE_BYTES (256 * 1024)
+#define AUTH_WARN_COST 13
 
 typedef struct {
   char *username;
@@ -223,40 +227,52 @@ static bool store_append(auth_store_t *store, const auth_entry_t *entry) {
 }
 
 auth_store_t *auth_load(const char *path) {
-  if (path == NULL || path[0] == '\0') {
+  size_t total = 0;
+  char *buf = fs_read_file(path, AUTH_MAX_FILE_BYTES, false, "auth file", &total);
+  if (buf == NULL) {
     return NULL;
   }
 
-  FILE *fp = fopen(path, "r");
-  if (fp == NULL) {
-    fprintf(stderr, "Failed to open auth file '%s': %s\n", path, strerror(errno));
+  if (memchr(buf, '\0', total) != NULL) {
+    fprintf(stderr, "%s: embedded NUL byte is not allowed\n", path);
+    mem_secure_zero(buf, total);
+    free(buf);
     return NULL;
   }
 
   auth_store_t *store = calloc(1, sizeof(*store));
   if (store == NULL) {
-    fclose(fp);
+    mem_secure_zero(buf, total);
+    free(buf);
     return NULL;
   }
 
   char line[AUTH_MAX_LINE_LEN];
+  size_t pos = 0;
   size_t line_no = 0;
   bool ok = true;
 
-  while (fgets(line, sizeof(line), fp) != NULL) {
+  while (pos < total) {
     line_no++;
-    size_t len = strlen(line);
+    size_t line_start = pos;
+    const char *nl = memchr(buf + pos, '\n', total - pos);
+    size_t raw_len = (nl != NULL) ? (size_t)(nl - (buf + pos)) : (total - pos);
+    pos += raw_len + ((nl != NULL) ? 1 : 0);
 
-    /* Reject truncated lines that exceeded AUTH_MAX_LINE_LEN without reaching '\n' */
-    if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+    if (raw_len >= sizeof(line) - 1) {
       fprintf(stderr, "%s:%zu: line exceeds maximum length (%d)\n", path, line_no, AUTH_MAX_LINE_LEN);
       ok = false;
       break;
     }
 
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-      line[--len] = '\0';
+    size_t len = raw_len;
+    while (len > 0 && buf[line_start + len - 1] == '\r') {
+      len--;
     }
+    if (len > 0) {
+      memcpy(line, buf + line_start, len);
+    }
+    line[len] = '\0';
 
     if (len == 0 || line[0] == '#') {
       continue;
@@ -338,7 +354,8 @@ auth_store_t *auth_load(const char *path) {
   }
 
   mem_secure_zero(line, sizeof(line));
-  fclose(fp);
+  mem_secure_zero(buf, total);
+  free(buf);
 
   if (!ok) {
     auth_free(store);
@@ -348,6 +365,13 @@ auth_store_t *auth_load(const char *path) {
     fprintf(stderr, "%s: auth file contains no credentials\n", path);
     auth_free(store);
     return NULL;
+  }
+
+  if (store->max_cost >= AUTH_WARN_COST) {
+    fprintf(stderr,
+            "Warning: auth file '%s' uses high bcrypt cost (%u); per-request verification may saturate CPU\n",
+            path,
+            store->max_cost);
   }
 
   /* Prebuild a valid dummy bcrypt hash at max_cost for timing-safe unknown-user checks */
@@ -475,12 +499,29 @@ int auth_upsert_user(const char *path,
     return -1;
   }
 
+  /* Reject symlinks, FIFOs, and directories before reading or atomically replacing path */
+  struct stat lst;
+  if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
+    fprintf(stderr, "Auth path '%s' is not a regular file\n", path);
+    return -1;
+  }
+
   struct stat existing_st;
   bool has_existing = false;
-  FILE *in = fopen(path, "r");
-  if (in != NULL) {
-    if (fstat(fileno(in), &existing_st) == 0) {
-      has_existing = true;
+  FILE *in = NULL;
+  int in_fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (in_fd >= 0) {
+    if (fstat(in_fd, &existing_st) != 0 || !S_ISREG(existing_st.st_mode) ||
+        existing_st.st_size < 0 || (size_t)existing_st.st_size > AUTH_MAX_FILE_BYTES) {
+      fprintf(stderr, "Auth file '%s' is not a valid regular file within size limits\n", path);
+      close(in_fd);
+      return -1;
+    }
+    has_existing = true;
+    in = fdopen(in_fd, "r");
+    if (in == NULL) {
+      close(in_fd);
+      return -1;
     }
   } else if (errno != ENOENT) {
     fprintf(stderr, "Failed to open auth file '%s': %s\n", path, strerror(errno));

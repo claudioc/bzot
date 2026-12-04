@@ -288,6 +288,88 @@ static void append_csv_header(char *dst, size_t dst_size, const char *val, size_
   }
 }
 
+/* Returns true if c is a valid RFC 9110 section 5.6.2 HTTP token character (tchar). */
+static bool is_http_tchar(unsigned char c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+    return true;
+  }
+  return strchr("!#$%&'*+-.^_`|~", c) != NULL && c != '\0';
+}
+
+bool http_parse_port(const char *val, int *out_port) {
+  if (val == NULL || val[0] == '\0' || out_port == NULL) {
+    return false;
+  }
+  long port = 0;
+  for (const char *p = val; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return false;
+    }
+    port = port * 10 + (*p - '0');
+    if (port > 65535) {
+      return false;
+    }
+  }
+  if (port < 1 || port > 65535) {
+    return false;
+  }
+  *out_port = (int)port;
+  return true;
+}
+
+bool http_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port) {
+  if (raw == NULL || raw[0] == '\0' || out == NULL || out_size == 0) {
+    return false;
+  }
+
+  size_t host_len = 0;
+  const char *colon = strchr(raw, ':');
+  if (colon != NULL) {
+    if (!allow_port || strchr(colon + 1, ':') != NULL) {
+      return false;
+    }
+    int port = 0;
+    if (!http_parse_port(colon + 1, &port)) {
+      return false;
+    }
+    host_len = (size_t)(colon - raw);
+  } else {
+    host_len = strlen(raw);
+  }
+
+  if (host_len == 0 || host_len > HTTP_MAX_HOST_NAME || host_len >= out_size) {
+    return false;
+  }
+
+  bool label_start = true;
+  for (size_t i = 0; i < host_len; i++) {
+    unsigned char c = (unsigned char)raw[i];
+    if (c == '.') {
+      if (label_start || i + 1 == host_len || raw[i - 1] == '-') {
+        return false;
+      }
+      out[i] = '.';
+      label_start = true;
+      continue;
+    }
+    if (c >= 'A' && c <= 'Z') {
+      c = (unsigned char)(c + ('a' - 'A'));
+    } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+      return false;
+    }
+    if (c == '-' && label_start) {
+      return false;
+    }
+    out[i] = (char)c;
+    label_start = false;
+  }
+  if (raw[host_len - 1] == '-') {
+    return false;
+  }
+  out[host_len] = '\0';
+  return true;
+}
+
 int http_url_decode(const char *src, char *dst, size_t dst_size) {
   if (src == NULL || dst == NULL || dst_size == 0) {
     return -1;
@@ -427,6 +509,8 @@ int http_parse_request(const char *raw, http_request_t *req) {
   const char *path_start = target_start;
   size_t path_rem = target_len;
   bool implicit_root = false;
+  bool has_abs_host = false;
+  char abs_norm_host[HTTP_MAX_HOST_NAME + 1] = "";
 
   if (target_start[0] != '/') {
     size_t scheme_len = 0;
@@ -447,9 +531,18 @@ int http_parse_request(const char *raw, http_request_t *req) {
       }
       p_abs++;
     }
-    if (p_abs == auth_start) {
-      return 400; /* empty authority */
+    size_t auth_len = (size_t)(p_abs - auth_start);
+    if (auth_len == 0 || auth_len >= HTTP_MAX_HOST) {
+      return 400; /* empty or overlong authority */
     }
+    char raw_abs_host[HTTP_MAX_HOST];
+    memcpy(raw_abs_host, auth_start, auth_len);
+    raw_abs_host[auth_len] = '\0';
+    /* Reject userinfo@ and invalid host/port syntax in absolute-form URI (RFC 9110 §4.2.4) */
+    if (!http_normalize_host(raw_abs_host, abs_norm_host, sizeof(abs_norm_host), true)) {
+      return 400;
+    }
+    has_abs_host = true;
 
     if (p_abs < sp2 && *p_abs == '/') {
       path_start = p_abs;
@@ -492,6 +585,7 @@ int http_parse_request(const char *raw, http_request_t *req) {
   /* Scan headers for Host, Authorization, and caching/range headers */
   bool seen_host = false;
   bool seen_auth = false;
+  bool seen_range = false;
   const char *p = line_end + 2;
   while (*p != '\0') {
     const char *next = strstr(p, "\r\n");
@@ -499,6 +593,28 @@ int http_parse_request(const char *raw, http_request_t *req) {
       break;
     }
     size_t hlen = (size_t)(next - p);
+
+    /*
+     * RFC 9112 §5.1 / RFC 9110 §5.5: every header line must begin with a
+     * non-empty tchar field-name immediately followed by ':' (no whitespace
+     * before ':' and no obs-fold leading whitespace), and field-value bytes
+     * must not contain control characters other than HTAB.
+     */
+    const char *colon = memchr(p, ':', hlen);
+    if (colon == NULL || colon == p) {
+      return 400;
+    }
+    for (const char *fn = p; fn < colon; fn++) {
+      if (!is_http_tchar((unsigned char)*fn)) {
+        return 400;
+      }
+    }
+    for (const char *fv = colon + 1; fv < next; fv++) {
+      unsigned char c = (unsigned char)*fv;
+      if ((c < 0x20 && c != '\t') || c == 0x7F) {
+        return 400;
+      }
+    }
 
     const char *host_prefix = "Host:";
     size_t host_plen = 5;
@@ -573,7 +689,18 @@ int http_parse_request(const char *raw, http_request_t *req) {
         trim_ows(&val, &vend);
         size_t vlen = (size_t)(vend - val);
         char *dst = (char *)req + extra_hdrs[i].offset;
-        if (extra_hdrs[i].merge_csv) {
+        if (extra_hdrs[i].offset == offsetof(http_request_t, range)) {
+          /* Treat multiple Range headers like multi-range (ignore and serve 200 OK). */
+          if (!seen_range) {
+            seen_range = true;
+            if (vlen > 0 && vlen < extra_hdrs[i].cap) {
+              memcpy(dst, val, vlen);
+              dst[vlen] = '\0';
+            }
+          } else {
+            dst[0] = '\0';
+          }
+        } else if (extra_hdrs[i].merge_csv) {
           append_csv_header(dst, extra_hdrs[i].cap, val, vlen);
         } else if (vlen > 0 && vlen < extra_hdrs[i].cap && dst[0] == '\0') {
           memcpy(dst, val, vlen);
@@ -588,6 +715,23 @@ int http_parse_request(const char *raw, http_request_t *req) {
   /* RFC 9112 §3.2: HTTP/1.1 requests MUST contain a Host header */
   if (is_http11 && !seen_host) {
     return 400;
+  }
+
+  /*
+   * Prevent Host vs. absolute-URI routing differentials: when an absolute-form
+   * target is used alongside a Host header, their normalized hostnames must
+   * match; in HTTP/1.0 without Host, populate req->host from the URI authority.
+   */
+  if (has_abs_host) {
+    if (seen_host) {
+      char hdr_norm_host[HTTP_MAX_HOST_NAME + 1];
+      if (!http_normalize_host(req->host, hdr_norm_host, sizeof(hdr_norm_host), true) ||
+          strcmp(abs_norm_host, hdr_norm_host) != 0) {
+        return 400;
+      }
+    } else {
+      memcpy(req->host, abs_norm_host, strlen(abs_norm_host) + 1);
+    }
   }
 
   return 0;
@@ -1171,18 +1315,12 @@ static int format_response_preamble(char *buf,
   return n;
 }
 
-/*
- * Sends an HTTP error or 410 Gone response. Serves custom <docroot>/404.html
- * (for 404) or <docroot>/410.html (for 410) when available, otherwise falls
- * back to plain text. Emits Cache-Control: private, no-store when is_private
- * is true.
- */
-static void send_error_response(net_conn_t *conn,
-                                int status,
-                                const char *docroot_real,
-                                bool is_head,
-                                const char *server_header,
-                                bool is_private) {
+void http_send_error(net_conn_t *conn,
+                     int status,
+                     const char *docroot_real,
+                     bool is_head,
+                     const char *server_header,
+                     bool is_private) {
   const char *reason = status_reason(status);
   const char *cache_line = is_private ? "Cache-Control: private, no-store\r\n" : "";
 
@@ -1230,17 +1368,18 @@ static void send_error_response(net_conn_t *conn,
     blen = 0;
   }
 
-  const char *extra_line = (status == 405) ? "Allow: GET, HEAD\r\n" : cache_line;
+  const char *allow_line = (status == 405) ? "Allow: GET, HEAD\r\n" : "";
   char header[1024];
   int plen = format_response_preamble(header, sizeof(header), status, server_header);
   int rlen = (plen > 0) ? snprintf(header + plen,
                                    sizeof(header) - (size_t)plen,
-                                   "%s"
+                                   "%s%s"
                                    "Content-Type: text/plain; charset=utf-8\r\n"
                                    "Content-Length: %d\r\n"
                                    "Connection: close\r\n"
                                    "\r\n",
-                                   extra_line,
+                                   allow_line,
+                                   cache_line,
                                    blen)
                         : -1;
 
@@ -1252,20 +1391,12 @@ static void send_error_response(net_conn_t *conn,
   }
 }
 
-void http_send_error(net_conn_t *conn,
-                     int status,
-                     const char *docroot_real,
-                     bool is_head,
-                     const char *server_header) {
-  send_error_response(conn, status, docroot_real, is_head, server_header, false);
-}
-
 void http_send_gone(net_conn_t *conn,
                     const char *docroot_real,
                     bool is_head,
                     const char *server_header,
                     bool is_private) {
-  send_error_response(conn, 410, docroot_real, is_head, server_header, is_private);
+  http_send_error(conn, 410, docroot_real, is_head, server_header, is_private);
 }
 
 void http_send_unauthorized(net_conn_t *conn,
@@ -1530,14 +1661,14 @@ int http_serve_file(net_conn_t *conn,
   int fd = open(file_path, O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
     int err_status = (errno == EACCES || errno == ELOOP) ? 403 : 404;
-    http_send_error(conn, err_status, NULL, is_head, server_header);
+    http_send_error(conn, err_status, NULL, is_head, server_header, is_private);
     return err_status;
   }
 
   struct stat st;
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     close(fd);
-    http_send_error(conn, 403, NULL, is_head, server_header);
+    http_send_error(conn, 403, NULL, is_head, server_header, is_private);
     return 403;
   }
 
@@ -1652,7 +1783,7 @@ int http_serve_file(net_conn_t *conn,
       if (rres == HTTP_RANGE_OK) {
         if (lseek(fd, (off_t)rstart, SEEK_SET) == (off_t)-1) {
           close(fd);
-          http_send_error(conn, 500, NULL, is_head, server_header);
+          http_send_error(conn, 500, NULL, is_head, server_header, is_private);
           return 500;
         }
         int64_t rlen_bytes = rend - rstart + 1;
@@ -1938,7 +2069,7 @@ int http_send_search_json(net_conn_t *conn,
   char total_buf[64];
   int tlen = snprintf(total_buf, sizeof(total_buf), ",\"total\":%zu,\"results\":[", total);
   if (tlen < 0 || (size_t)tlen >= sizeof(total_buf)) {
-    http_send_error(conn, 500, NULL, is_head, server_header);
+    http_send_error(conn, 500, NULL, is_head, server_header, is_private);
     return 500;
   }
 
@@ -1972,7 +2103,7 @@ int http_send_search_json(net_conn_t *conn,
 
   if (!ok) {
     free(jb.data);
-    http_send_error(conn, 500, NULL, is_head, server_header);
+    http_send_error(conn, 500, NULL, is_head, server_header, is_private);
     return 500;
   }
 

@@ -158,24 +158,7 @@ static char *resolve_config_path(const char *base_dir, const char *val) {
 }
 
 bool config_parse_port(const char *val, int *out_port) {
-  if (val == NULL || val[0] == '\0' || out_port == NULL) {
-    return false;
-  }
-  long port = 0;
-  for (const char *p = val; *p != '\0'; p++) {
-    if (*p < '0' || *p > '9') {
-      return false;
-    }
-    port = port * 10 + (*p - '0');
-    if (port > 65535) {
-      return false;
-    }
-  }
-  if (port < 1 || port > 65535) {
-    return false;
-  }
-  *out_port = (int)port;
-  return true;
+  return http_parse_port(val, out_port);
 }
 
 bool config_validate_bind_addr(const char *val) {
@@ -237,56 +220,7 @@ const char *config_log_mode_name(log_mode_t mode) {
 }
 
 bool config_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port) {
-  if (raw == NULL || raw[0] == '\0' || out == NULL || out_size == 0) {
-    return false;
-  }
-
-  size_t host_len = 0;
-  const char *colon = strchr(raw, ':');
-  if (colon != NULL) {
-    if (!allow_port || strchr(colon + 1, ':') != NULL) {
-      return false;
-    }
-    int port = 0;
-    if (!config_parse_port(colon + 1, &port)) {
-      return false;
-    }
-    host_len = (size_t)(colon - raw);
-  } else {
-    host_len = strlen(raw);
-  }
-
-  if (host_len == 0 || host_len > CONFIG_MAX_HOST_LEN || host_len >= out_size) {
-    return false;
-  }
-
-  bool label_start = true;
-  for (size_t i = 0; i < host_len; i++) {
-    unsigned char c = (unsigned char)raw[i];
-    if (c == '.') {
-      if (label_start || i + 1 == host_len || raw[i - 1] == '-') {
-        return false;
-      }
-      out[i] = '.';
-      label_start = true;
-      continue;
-    }
-    if (c >= 'A' && c <= 'Z') {
-      c = (unsigned char)(c + ('a' - 'A'));
-    } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
-      return false;
-    }
-    if (c == '-' && label_start) {
-      return false;
-    }
-    out[i] = (char)c;
-    label_start = false;
-  }
-  if (raw[host_len - 1] == '-') {
-    return false;
-  }
-  out[host_len] = '\0';
-  return true;
+  return http_normalize_host(raw, out, out_size, allow_port);
 }
 
 /* Parses a strict boolean token ("true" or "false"); returns false on invalid tokens. */

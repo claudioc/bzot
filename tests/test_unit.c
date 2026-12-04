@@ -201,6 +201,31 @@ static void test_parse_request(void) {
   assert(strcmp(req.path, "/") == 0);
   assert(strcmp(req.query, "a=1") == 0);
 
+  /* HTTP/1.0 absolute-form without Host populates req.host; mismatches and userinfo@ fail */
+  assert(http_parse_request("GET http://Example.COM:8080/hi HTTP/1.0\r\n\r\n", &req) == 0);
+  assert(strcmp(req.host, "example.com") == 0);
+  assert(strcmp(req.path, "/hi") == 0);
+  assert(http_parse_request("GET http://site-a.example/hi HTTP/1.1\r\n"
+                            "Host: site-b.example\r\n\r\n",
+                            &req) == 400);
+  assert(http_parse_request("GET http://user@example.com/hi HTTP/1.1\r\n"
+                            "Host: example.com\r\n\r\n",
+                            &req) == 400);
+
+  /* RFC 9112 §5.1: header field-name must be tchar without space before ':' or control chars */
+  assert(http_parse_request("GET / HTTP/1.1\r\nHost : example.com\r\nHost: legit.com\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\nNoColonLine\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\n Obs-Fold: x\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: a\x07" "b\r\n\r\n", &req) == 400);
+
+  /* Duplicate Range headers reset req.range so serving falls back to 200 OK */
+  assert(http_parse_request("GET /app.js HTTP/1.1\r\n"
+                            "Host: example.com\r\n"
+                            "Range: bytes=0-4\r\n"
+                            "Range: bytes=5-9\r\n\r\n",
+                            &req) == 0);
+  assert(req.range[0] == '\0');
+
   assert(http_parse_request("GET ftp://example.com/file HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET http:///path HTTP/1.1\r\nHost: x\r\n\r\n", &req) == 400);
 
@@ -622,6 +647,40 @@ static void test_auth_htpasswd_and_verify(void) {
   assert(auth_verify_header(store, "Basic OnBhc3M=") == false);     /* empty username */
 
   auth_free(store);
+
+  /* Symlinks and embedded NUL bytes must be rejected by auth_load() and auth_upsert_user() */
+  char sym_htpath[PATH_MAX + 32];
+  assert((size_t)snprintf(sym_htpath, sizeof(sym_htpath), "%s/htpasswd_link", tmpdir) <
+         sizeof(sym_htpath));
+  assert(symlink(htpath, sym_htpath) == 0);
+  {
+    int saved_err = dup(STDERR_FILENO);
+    int dn = open("/dev/null", O_WRONLY);
+    assert(saved_err >= 0 && dn >= 0);
+    dup2(dn, STDERR_FILENO);
+    assert(auth_load(sym_htpath) == NULL);
+    assert(auth_upsert_user(sym_htpath, "eve", hash_bob, NULL) == -1);
+    dup2(saved_err, STDERR_FILENO);
+    close(dn);
+    close(saved_err);
+  }
+  unlink(sym_htpath);
+
+  {
+    FILE *nf = fopen(htpath, "wb");
+    assert(nf != NULL);
+    const char nul_entry[] = "alice:$2y$04$Kg4fGVgcm2aNyfAF80hya.ybg94sTn.juFQSmEM/PAA0W4o9.vpBe\0x\n";
+    assert(fwrite(nul_entry, 1, sizeof(nul_entry) - 1, nf) == sizeof(nul_entry) - 1);
+    fclose(nf);
+    int saved_err = dup(STDERR_FILENO);
+    int dn = open("/dev/null", O_WRONLY);
+    assert(saved_err >= 0 && dn >= 0);
+    dup2(dn, STDERR_FILENO);
+    assert(auth_load(htpath) == NULL);
+    dup2(saved_err, STDERR_FILENO);
+    close(dn);
+    close(saved_err);
+  }
 
   /* Malformed htpasswd files must fail auth_load() */
   const char *bad_contents[] = {

@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.0.0")
+        self.assertEqual(headers["server"], "bzot/1.0.1")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -376,6 +376,19 @@ class BzotIntegrationTest(unittest.TestCase):
         self.assertEqual(status, "HTTP/1.1 200 OK")
         self.assertIn(b"Hello from bzot", body)
 
+        # Mismatched absolute-form authority vs. Host, space-before-colon, and embedded NUL fail fast
+        for bad_req in [
+            b"GET http://evil.example/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET http://user@localhost/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost : evil.example\r\nHost: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Null: a\x00b\r\n\r\n",
+        ]:
+            with self.subTest(bad_req=bad_req):
+                t0 = time.monotonic()
+                st_bad, _, _ = parse_response(self.send_raw(bad_req))
+                self.assertEqual(st_bad, "HTTP/1.1 400 Bad Request")
+                self.assertLess(time.monotonic() - t0, 2.0)
+
     # Testing whether -a without TLS flags fails fast.
     def test_client_ca_without_tls_fails(self) -> None:
         res = subprocess.run(
@@ -447,7 +460,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 1.0.0 (+tls)" if bzot_has_tls() else "bzot 1.0.0"
+        expected = "bzot 1.0.1 (+tls)" if bzot_has_tls() else "bzot 1.0.1"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -552,8 +565,8 @@ class BzotTlsIntegrationTest(unittest.TestCase):
         with open(os.path.join(cls.docroot, "index.html"), "wb") as f:
             f.write(b"<h1>Hello over HTTPS!</h1>\n")
 
-        cls.cert_path = os.path.join(cls.tmpdir.name, "cert.pem")
-        cls.key_path = os.path.join(cls.tmpdir.name, "key.pem")
+        cls.cert_path = os.path.join(cls.docroot, "cert.pem")
+        cls.key_path = os.path.join(cls.docroot, "key.pem")
         subprocess.run(
             [
                 "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -628,7 +641,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.0.0")
+        self.assertEqual(headers["server"], "bzot/1.0.1")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -641,12 +654,14 @@ class BzotTlsIntegrationTest(unittest.TestCase):
         self.assertEqual(headers["content-length"], str(len(b"<h1>Hello over HTTPS!</h1>\n")))
         self.assertEqual(body, b"")
 
-    # Testing whether HTTPS returns 404 Not Found for missing files.
+    # Testing whether HTTPS returns 404 Not Found for missing files and configured cert/key files.
     def test_https_not_found(self) -> None:
-        status, _, _ = parse_response(
-            self.send_tls(b"GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        )
-        self.assertEqual(status, "HTTP/1.1 404 Not Found")
+        for path in [b"/nope", b"/key.pem", b"/cert.pem"]:
+            with self.subTest(path=path):
+                status, _, _ = parse_response(
+                    self.send_tls(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 404 Not Found")
 
     # Testing whether HTTPS honors If-Modified-Since with 304 Not Modified.
     def test_https_if_modified_since_304(self) -> None:
@@ -775,8 +790,10 @@ class BzotAuthIntegrationTest(unittest.TestCase):
             f.write(b"<h1>Protected Index</h1>\n")
         with open(os.path.join(cls.docroot, "posts", "index.html"), "wb") as f:
             f.write(b"<h1>Protected Posts</h1>\n")
+        with open(os.path.join(cls.docroot, "404.html"), "wb") as f:
+            f.write(b"<h1>Private 404</h1>\n")
 
-        cls.htpasswd = os.path.join(cls.tmpdir.name, "htpasswd")
+        cls.htpasswd = os.path.join(cls.docroot, "htpasswd")
         cls.alice_old_pw = "initial-password"
         cls.alice_new_pw = "secret:with:colons"
         cls.bob_pw = "bob-secret-pw"
@@ -914,7 +931,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/1.0.0")
+                self.assertEqual(headers.get("server"), "bzot/1.0.1")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
@@ -997,6 +1014,18 @@ class BzotAuthIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n" + h1 + h2 + b"\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 400 Bad Request")
+
+    # Testing whether htpasswd inside docroot is hidden (404) and authenticated 404 sends private, no-store.
+    def test_auth_file_hidden_and_private_404_cache(self) -> None:
+        hdr = self.auth_header("alice", self.alice_new_pw)
+        for path in [b"/htpasswd", b"/missing-secret"]:
+            with self.subTest(path=path):
+                status, headers, body = parse_response(
+                    self.send_raw(b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\n" + hdr + b"\r\n")
+                )
+                self.assertEqual(status, "HTTP/1.1 404 Not Found")
+                self.assertEqual(headers.get("cache-control"), "private, no-store")
+                self.assertEqual(body, b"<h1>Private 404</h1>\n")
 
 
 class BzotSearchIntegrationTest(unittest.TestCase):

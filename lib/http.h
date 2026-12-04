@@ -31,6 +31,7 @@
 #define HTTP_MAX_PATH 2048
 #define HTTP_MAX_DATE 128
 #define HTTP_MAX_HOST 256
+#define HTTP_MAX_HOST_NAME 253
 #define HTTP_MAX_AUTH 1024
 #define HTTP_MAX_ETAG 96
 #define HTTP_MAX_IF_NONE_MATCH 512
@@ -107,11 +108,21 @@ int http_split_target(const char *target,
                       char *out_query,
                       size_t query_size);
 
+/* Parses a port string strictly as ASCII digits in [1..65535]. */
+bool http_parse_port(const char *val, int *out_port);
+
+/*
+ * Validates and normalizes a hostname (lowercase ASCII DNS/IPv4 labels, 1..253
+ * bytes, no wildcards, userinfo, or empty labels). When allow_port is true,
+ * accepts an optional valid ':port' suffix and strips it from out.
+ */
+bool http_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port);
+
 /*
  * Parses an HTTP/1.x request buffer (up to CRLFCRLF) into req.
- * Strips query strings/fragments, URL-decodes the target path, and extracts
- * If-Modified-Since if present. Returns 0 on success, or an HTTP error status
- * code (400 or 405).
+ * Strips query strings/fragments, URL-decodes the target path, validates header
+ * syntax and absolute-form authority vs. Host, and extracts conditional/range/auth
+ * headers if present. Returns 0 on success, or an HTTP error status code (400 or 405).
  */
 int http_parse_request(const char *raw, http_request_t *req);
 
@@ -177,13 +188,15 @@ int http_resolve_path(const char *docroot_real,
 
 /*
  * Sends an HTTP error response (serving <docroot_real>/404.html on 404 if
- * present). Includes a Server header when server_header is non-NULL.
+ * present). Emits Cache-Control: private, no-store when is_private is true.
+ * Includes a Server header when server_header is non-NULL.
  */
 void http_send_error(net_conn_t *conn,
                      int status,
                      const char *docroot_real,
                      bool is_head,
-                     const char *server_header);
+                     const char *server_header,
+                     bool is_private);
 
 /*
  * Sends a 410 Gone response (serving <docroot_real>/410.html when present,

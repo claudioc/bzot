@@ -2,6 +2,14 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 1.0.1 - 2026-12-04
+
+### Security & Hardening
+- **Sensitive runtime file hiding (`main.c`)**: Canonicalizes configured `auth_file` (`-A`) and TLS `tls_cert`/`tls_key`/`tls_client_ca` (`-c`/`-k`/`-a`) paths before dropping privileges and blocks them over HTTP (`404 Not Found`) across all sites, alongside `-f` and `-r`.
+- **Bounded `O_NOFOLLOW` `htpasswd` I/O (`lib/auth.c`)**: Switched `auth_load()` to `fs_read_file()` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`, `256 KiB` cap, embedded-NUL rejection, secure buffer wipe), hardened `auth_upsert_user()` (`-P`) to reject symlinks/non-regular files, and added a startup warning when an `htpasswd` entry uses bcrypt cost `>= 13`.
+- **HTTP/1.1 parser & authority hardening (`lib/http.c`, `lib/config.c`, `main.c`)**: Promoted shared `http_parse_port()` / `http_normalize_host()` helpers, enforced matching normalized hostnames between `absolute-form` URI authorities and `Host:` headers (rejecting `userinfo@` and mismatches with `400`), required strict RFC 9110 `tchar` header names without space-before-colon or control bytes, reset duplicate `Range:` headers to fall back to `200 OK`, and immediately rejected embedded `\0` bytes in request headers with `400` (`O(N)` boundary scan instead of 10s worker stall).
+- **Authenticated error `Cache-Control` (`lib/http.c`, `main.c`)**: Post-auth error responses (including custom `<docroot>/404.html` and `405` responses) now emit `Cache-Control: private, no-store` when Basic Auth is active.
+
 ## 1.0.0 - 2026-12-03
 
 ### Features
