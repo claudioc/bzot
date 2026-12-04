@@ -275,7 +275,7 @@ static void print_usage(const char *prog)
           "  -f file       Load [server] and optional [site] settings from INI config file\n"
           "  -p port       Port to listen on (default: %d)\n"
           "  -d docroot    Directory to serve static files from (default: %s)\n"
-          "  -b bind_addr  IPv4 address to bind to (default: %s)\n"
+          "  -b bind_addr  IPv4 or IPv6 address to bind to (default: %s; :: for dual-stack)\n"
           "  -s server_id  Server header value, or \"\" to disable (default: %s)\n"
           "  -c cert.pem   TLS certificate chain file in PEM format (enables HTTPS)\n"
           "  -k key.pem    TLS private key file in PEM format (required with -c)\n"
@@ -292,8 +292,8 @@ static void print_usage(const char *prog)
           "                and exit without binding a socket\n"
           "  -t input      Run a one-shot test during -I (query, path with -r, or URL with [site])\n"
           "  -Z            Disable serving pre-compressed .br/.gz static files\n"
-          "  -L mode       Access log mode: anon (default, /24 IPv4 mask), errors (4xx/5xx\n"
-          "                only, /24 mask), none (disable access logs), or full (raw IP)\n"
+          "  -L mode       Access log mode: anon (default, /24 IPv4 and /48 IPv6 mask),\n"
+          "                errors (4xx/5xx only, masked), none, or full (raw IP)\n"
           "  -v            Print version and exit\n"
           "  -h            Show this help message\n",
           prog,
@@ -445,38 +445,6 @@ static int run_passwd_mode(const char *username, const char *auth_file)
 }
 
 /*
- * Masks the last octet of an IPv4 address to /24 (e.g. "203.0.113.42" ->
- * "203.0.113.0") so access logs never store identifying client IPs.
- */
-static void anonymize_ipv4(const char *ip, char *out, size_t out_size)
-{
-  if (out == NULL || out_size < 2)
-  {
-    return;
-  }
-  if (ip == NULL || ip[0] == '\0')
-  {
-    strcpy(out, "-");
-    return;
-  }
-  const char *last_dot = strrchr(ip, '.');
-  if (last_dot == NULL)
-  {
-    strcpy(out, "-");
-    return;
-  }
-  size_t prefix_len = (size_t)(last_dot - ip + 1);
-  if (prefix_len + 2 > out_size)
-  {
-    strcpy(out, "-");
-    return;
-  }
-  memcpy(out, ip, prefix_len);
-  out[prefix_len] = '0';
-  out[prefix_len + 1] = '\0';
-}
-
-/*
  * Formats a single-line UTC access log entry into buf respecting the configured
  * privacy mode. Returns bytes written (0 when suppressed by mode or truncated).
  */
@@ -498,7 +466,7 @@ static size_t format_access_log_line(char *buf,
     return 0;
   }
 
-  char masked_ip[INET_ADDRSTRLEN];
+  char masked_ip[INET6_ADDRSTRLEN];
   const char *logged_ip;
   if (mode == LOG_MODE_FULL)
   {
@@ -506,7 +474,7 @@ static size_t format_access_log_line(char *buf,
   }
   else
   {
-    anonymize_ipv4(client_ip, masked_ip, sizeof(masked_ip));
+    net_anonymize_ip(client_ip, masked_ip, sizeof(masked_ip));
     logged_ip = masked_ip;
   }
 
@@ -1028,16 +996,18 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
     return EXIT_FAILURE;
   }
 
+  char listen_ep[INET6_ADDRSTRLEN + 16];
+  net_format_endpoint(cfg->bind_addr, cfg->port, listen_ep, sizeof(listen_ep));
+
   const char *conf_display =
       (config_real != NULL && config_real[0] != '\0') ? config_real : config_file;
   printf("Configuration inspection for %s:\n"
-         "  Listen            : %s:%d (%s, %zu sites)\n"
+         "  Listen            : %s (%s, %zu sites)\n"
          "  User              : %s\n"
          "  Log mode          : %s\n"
          "  Server header     : %s\n",
          conf_display,
-         cfg->bind_addr,
-         cfg->port,
+         listen_ep,
          any_tls ? "https/sni" : "http",
          site_count,
          (cfg->user != NULL) ? cfg->user : "(current)",
@@ -1272,10 +1242,13 @@ static int run_inspect_mode(const bzot_config_t *cfg,
       return EXIT_FAILURE;
     }
 
+    char listen_ep[INET6_ADDRSTRLEN + 16];
+    net_format_endpoint(cfg->bind_addr, cfg->port, listen_ep, sizeof(listen_ep));
+
     const char *conf_display =
         (config_real != NULL && config_real[0] != '\0') ? config_real : config_file;
     printf("Configuration inspection for %s:\n"
-           "  Listen            : %s:%d (%s)\n"
+           "  Listen            : %s (%s)\n"
            "  Docroot           : %s\n"
            "  User              : %s\n"
            "  Log mode          : %s\n"
@@ -1284,8 +1257,7 @@ static int run_inspect_mode(const bzot_config_t *cfg,
            "  Search (-S)       : %s\n"
            "  Redirects         : %s\n",
            conf_display,
-           cfg->bind_addr,
-           cfg->port,
+           listen_ep,
            (cfg->tls_cert != NULL) ? "https" : "http",
            docroot_real,
            (cfg->user != NULL) ? cfg->user : "(current)",
@@ -2190,7 +2162,19 @@ int main(int argc, char **argv)
     goto cleanup;
   }
 
-  server_sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  char listen_ep[INET6_ADDRSTRLEN + 16];
+  net_format_endpoint(cfg.bind_addr, cfg.port, listen_ep, sizeof(listen_ep));
+
+  struct sockaddr_storage server_addr;
+  socklen_t server_len = 0;
+  bool dual_stack = false;
+  if (!net_parse_sockaddr(cfg.bind_addr, cfg.port, &server_addr, &server_len, &dual_stack))
+  {
+    fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
+    goto cleanup;
+  }
+
+  server_sockfd = socket(server_addr.ss_family, SOCK_STREAM, 0);
   if (server_sockfd == -1)
   {
     fprintf(stderr, "Can't open server socket: %s\n", strerror(errno));
@@ -2204,19 +2188,23 @@ int main(int argc, char **argv)
    */
   net_set_sock_opt(server_sockfd, SO_REUSEADDR, true);
 
-  struct sockaddr_in server;
-  memset(&server, 0, sizeof(server));
-  server.sin_family = AF_INET;
-  server.sin_port = htons((uint16_t)cfg.port);
-  if (inet_pton(AF_INET, cfg.bind_addr, &server.sin_addr) != 1)
+  if (server_addr.ss_family == AF_INET6)
   {
-    fprintf(stderr, "Invalid bind address: %s\n", cfg.bind_addr);
-    goto cleanup;
+    /*
+     * Bind "::" dual-stack (IPv6 + IPv4-mapped IPv4) and specific IPv6
+     * addresses as IPv6-only so Linux/macOS defaults never diverge.
+     */
+    int v6only = dual_stack ? 0 : 1;
+    if (setsockopt(server_sockfd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) == -1)
+    {
+      fprintf(stderr, "Failed to configure IPV6_V6ONLY on %s: %s\n", listen_ep, strerror(errno));
+      goto cleanup;
+    }
   }
 
-  if (bind(server_sockfd, (struct sockaddr *)&server, sizeof(server)) == -1)
+  if (bind(server_sockfd, (struct sockaddr *)&server_addr, server_len) == -1)
   {
-    fprintf(stderr, "Bind failed on %s:%d: %s\n", cfg.bind_addr, cfg.port, strerror(errno));
+    fprintf(stderr, "Bind failed on %s: %s\n", listen_ep, strerror(errno));
     goto cleanup;
   }
 
@@ -2270,12 +2258,11 @@ int main(int argc, char **argv)
 
   if (!vhost_mode)
   {
-    printf("bzot %s serving %s on %s://%s:%d%s%s\n",
+    printf("bzot %s serving %s on %s://%s%s%s\n",
            BZOT_VERSION,
            sites[0].docroot_real,
            tls_ctx ? "https" : "http",
-           cfg.bind_addr,
-           cfg.port,
+           listen_ep,
            sites[0].tls_client_ca ? " (client certificates required)" : "",
            sites[0].auth_store ? " (basic auth enabled)" : "");
     if (sites[0].search_idx != NULL)
@@ -2297,12 +2284,11 @@ int main(int argc, char **argv)
   }
   else
   {
-    printf("bzot %s serving %zu virtual host(s) on %s://%s:%d...\n",
+    printf("bzot %s serving %zu virtual host(s) on %s://%s...\n",
            BZOT_VERSION,
            site_count,
            tls_ctx ? "https" : "http",
-           cfg.bind_addr,
-           cfg.port);
+           listen_ep);
     for (size_t i = 0; i < site_count; i++)
     {
       const site_runtime_t *s = &sites[i];
@@ -2421,7 +2407,7 @@ int main(int argc, char **argv)
       continue;
     }
 
-    struct sockaddr_in client;
+    struct sockaddr_storage client;
     socklen_t client_len = sizeof(client);
     memset(&client, 0, sizeof(client));
 
@@ -2452,11 +2438,8 @@ int main(int argc, char **argv)
       continue;
     }
 
-    char client_ip[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &client.sin_addr, client_ip, sizeof(client_ip)) == NULL)
-    {
-      strcpy(client_ip, "-");
-    }
+    char client_ip[INET6_ADDRSTRLEN];
+    net_sockaddr_to_ip((const struct sockaddr *)&client, client_ip, sizeof(client_ip));
 
 #if USE_MULTIPROCESS
     sigset_t mask, oldmask;

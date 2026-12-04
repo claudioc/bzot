@@ -22,8 +22,10 @@
 
 #include "tls.h"
 
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
 /*
@@ -55,5 +57,33 @@ ssize_t net_conn_write_all(net_conn_t *conn, const void *buf, size_t len);
 
 /* Closes a connection (sending TLS close_notify if encrypted) and its socket. */
 void net_conn_close(net_conn_t *conn);
+
+/*
+ * Parses an IPv4 or IPv6 literal and port into *out_addr / *out_len.
+ * Sets *out_dual_stack (when non-NULL) to true for the IPv6 wildcard "::" so
+ * the caller can clear IPV6_V6ONLY for dual-stack listening.
+ */
+bool net_parse_sockaddr(const char *ip,
+                        int port,
+                        struct sockaddr_storage *out_addr,
+                        socklen_t *out_len,
+                        bool *out_dual_stack);
+
+/*
+ * Formats a peer sockaddr into a printable IP string, unwrapping IPv4-mapped
+ * IPv6 addresses (::ffff:a.b.c.d) to plain dotted-quad IPv4. Writes "-" on
+ * invalid or unsupported families.
+ */
+void net_sockaddr_to_ip(const struct sockaddr *sa, char *out, size_t out_size);
+
+/*
+ * Masks a client IP for privacy-preserving logs: zeroes the last octet of IPv4
+ * (/24, including IPv4-mapped IPv6) and keeps only the top 48 bits of native
+ * IPv6 (/48). Writes "-" on NULL, empty, or invalid input.
+ */
+void net_anonymize_ip(const char *ip, char *out, size_t out_size);
+
+/* Formats an IP and port into "[ip]:port" for IPv6 or "ip:port" for IPv4. */
+void net_format_endpoint(const char *ip, int port, char *out, size_t out_size);
 
 #endif /* BZOT_NET_H */

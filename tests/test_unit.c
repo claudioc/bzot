@@ -1871,7 +1871,8 @@ static void test_config_parse_rejects_invalid(void) {
       "[server]\nport = 70000\n",
       "[server]\nport = abc\n",
       "[server]\nbind = not-an-ip\n",
-      "[server]\nbind = ::1\n",
+      "[server]\nbind = [::1]\n",
+      "[server]\nbind = fe80::1%lo0\n",
       "[server]\nsearch = yes\n",
       "[server]\nprecompressed = 1\n",
       "[server]\nlog = verbose\n",
@@ -1914,8 +1915,13 @@ static void test_dry_helpers(void) {
 
   assert(config_validate_bind_addr("127.0.0.1"));
   assert(config_validate_bind_addr("0.0.0.0"));
+  assert(config_validate_bind_addr("::1"));
+  assert(config_validate_bind_addr("::"));
+  assert(config_validate_bind_addr("2001:db8::1"));
   assert(!config_validate_bind_addr("not-an-ip"));
-  assert(!config_validate_bind_addr("::1"));
+  assert(!config_validate_bind_addr("[::1]"));
+  assert(!config_validate_bind_addr("fe80::1%lo0"));
+  assert(!config_validate_bind_addr(":::"));
   assert(!config_validate_bind_addr(""));
 
   assert(config_validate_server_id(""));
@@ -2049,6 +2055,15 @@ static void test_vhosts_config_and_http(void) {
   assert(!config_normalize_host("bad.com.", hbuf, sizeof(hbuf), true));
   assert(!config_normalize_host("[::1]:8080", hbuf, sizeof(hbuf), true));
   assert(!config_normalize_host("", hbuf, sizeof(hbuf), true));
+  assert(http_normalize_host("[::1]:8080", hbuf, sizeof(hbuf), true) &&
+         strcmp(hbuf, "[::1]") == 0);
+  assert(http_normalize_host("[2001:DB8:0:0::1]:443", hbuf, sizeof(hbuf), true) &&
+         strcmp(hbuf, "[2001:db8::1]") == 0);
+  assert(http_normalize_host("[0:0::1]", hbuf, sizeof(hbuf), false) &&
+         strcmp(hbuf, "[::1]") == 0);
+  assert(!http_normalize_host("[::1]:8080", hbuf, sizeof(hbuf), false));
+  assert(!http_normalize_host("[::1]x", hbuf, sizeof(hbuf), true));
+  assert(!http_normalize_host("::1", hbuf, sizeof(hbuf), true));
 
   assert(http_is_valid_http_url("https://claudio.cica.li"));
   assert(http_is_valid_http_url("http://localhost:8081/blog"));
@@ -2167,6 +2182,85 @@ static void test_vhosts_config_and_http(void) {
   close(saved_err);
 }
 
+/* Testing IPv4/IPv6 socket parsing, IP anonymization, endpoint formatting, and IPv6 HTTP hosts. */
+static void test_ipv6_net_and_http_helpers(void) {
+  struct sockaddr_storage ss;
+  socklen_t slen = 0;
+  bool dual = false;
+
+  assert(net_parse_sockaddr("127.0.0.1", 8081, &ss, &slen, &dual));
+  assert(ss.ss_family == AF_INET && slen == (socklen_t)sizeof(struct sockaddr_in) && !dual);
+
+  assert(net_parse_sockaddr("::1", 8081, &ss, &slen, &dual));
+  assert(ss.ss_family == AF_INET6 && slen == (socklen_t)sizeof(struct sockaddr_in6) && !dual);
+
+  assert(net_parse_sockaddr("::", 443, &ss, &slen, &dual));
+  assert(ss.ss_family == AF_INET6 && slen == (socklen_t)sizeof(struct sockaddr_in6) && dual);
+
+  assert(!net_parse_sockaddr("[::1]", 8081, &ss, &slen, &dual));
+  assert(!net_parse_sockaddr("::1", 70000, &ss, &slen, &dual));
+
+  char ipbuf[INET6_ADDRSTRLEN];
+  assert(net_parse_sockaddr("203.0.113.42", 80, &ss, &slen, NULL));
+  net_sockaddr_to_ip((const struct sockaddr *)&ss, ipbuf, sizeof(ipbuf));
+  assert(strcmp(ipbuf, "203.0.113.42") == 0);
+
+  assert(net_parse_sockaddr("2001:DB8::1", 80, &ss, &slen, NULL));
+  net_sockaddr_to_ip((const struct sockaddr *)&ss, ipbuf, sizeof(ipbuf));
+  assert(strcmp(ipbuf, "2001:db8::1") == 0);
+
+  assert(net_parse_sockaddr("::ffff:203.0.113.42", 80, &ss, &slen, NULL));
+  net_sockaddr_to_ip((const struct sockaddr *)&ss, ipbuf, sizeof(ipbuf));
+  assert(strcmp(ipbuf, "203.0.113.42") == 0);
+
+  char anon[INET6_ADDRSTRLEN];
+  net_anonymize_ip("203.0.113.42", anon, sizeof(anon));
+  assert(strcmp(anon, "203.0.113.0") == 0);
+  net_anonymize_ip("::ffff:203.0.113.42", anon, sizeof(anon));
+  assert(strcmp(anon, "203.0.113.0") == 0);
+  net_anonymize_ip("2001:db8:abcd:1234:5678::1", anon, sizeof(anon));
+  assert(strcmp(anon, "2001:db8:abcd::") == 0);
+  net_anonymize_ip("::1", anon, sizeof(anon));
+  assert(strcmp(anon, "::") == 0);
+  net_anonymize_ip("invalid", anon, sizeof(anon));
+  assert(strcmp(anon, "-") == 0);
+
+  char ep[INET6_ADDRSTRLEN + 16];
+  net_format_endpoint("127.0.0.1", 8081, ep, sizeof(ep));
+  assert(strcmp(ep, "127.0.0.1:8081") == 0);
+  net_format_endpoint("::", 8081, ep, sizeof(ep));
+  assert(strcmp(ep, "[::]:8081") == 0);
+
+  char uh[HTTP_MAX_HOST_NAME + 1];
+  char up[HTTP_MAX_PATH];
+  char uq[HTTP_MAX_PATH];
+  assert(http_parse_url("http://[2001:DB8::1]:8080/a%20b?x=1",
+                        strlen("http://[2001:DB8::1]:8080/a%20b?x=1"),
+                        uh,
+                        sizeof(uh),
+                        up,
+                        sizeof(up),
+                        uq,
+                        sizeof(uq)) == 0);
+  assert(strcmp(uh, "[2001:db8::1]") == 0);
+  assert(strcmp(up, "/a b") == 0);
+  assert(strcmp(uq, "x=1") == 0);
+
+  http_request_t req;
+  assert(http_parse_request("GET http://[::1]:8080/hello HTTP/1.1\r\n"
+                            "Host: [0:0::1]:8080\r\n\r\n",
+                            &req) == 0);
+  assert(strcmp(req.path, "/hello") == 0);
+
+  const char *v6_conf = "[server]\nbind = ::\nport = 8081\n";
+  config_doc_t *doc = config_parse(v6_conf, strlen(v6_conf), "/tmp", "v6.conf");
+  assert(doc != NULL);
+  bzot_config_t cfg = BZOT_DEFAULT_CONFIG;
+  config_apply(doc, &cfg, NULL);
+  assert(strcmp(cfg.bind_addr, "::") == 0);
+  config_free(doc);
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
@@ -2202,6 +2296,7 @@ int main(void) {
   test_config_parse_rejects_invalid();
   test_dry_helpers();
   test_vhosts_config_and_http();
+  test_ipv6_net_and_http_helpers();
 
   puts("All C unit tests passed.");
   return 0;

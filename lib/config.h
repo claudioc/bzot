@@ -143,7 +143,7 @@ bool config_normalize_host(const char *raw, char *out, size_t out_size, bool all
 /* Parses a port string strictly as ASCII digits in [1..65535]. */
 bool config_parse_port(const char *val, int *out_port);
 
-/* Validates an IPv4 dotted-quad bind address via inet_pton(AF_INET). */
+/* Validates an IPv4 or IPv6 bind address literal via net_parse_sockaddr(). */
 bool config_validate_bind_addr(const char *val);
 
 /*

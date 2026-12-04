@@ -142,9 +142,10 @@ bool http_parse_redirect_status(const char *tok, bool allow_gone, int *out_statu
 bool http_parse_port(const char *val, int *out_port);
 
 /*
- * Validates and normalizes a hostname (lowercase ASCII DNS/IPv4 labels, 1..253
- * bytes, no wildcards, userinfo, or empty labels). When allow_port is true,
- * accepts an optional valid ':port' suffix and strips it from out.
+ * Validates and normalizes a hostname (lowercase ASCII DNS/IPv4 labels or
+ * bracketed IPv6 literals such as "[::1]", 1..253 bytes, no wildcards,
+ * userinfo, or empty labels). When allow_port is true, accepts an optional
+ * valid ':port' suffix and strips it from out.
  */
 bool http_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port);
 

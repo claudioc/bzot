@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.0.1")
+        self.assertEqual(headers["server"], "bzot/1.1.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -460,7 +460,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 1.0.1 (+tls)" if bzot_has_tls() else "bzot 1.0.1"
+        expected = "bzot 1.1.0 (+tls)" if bzot_has_tls() else "bzot 1.1.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -641,7 +641,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.0.1")
+        self.assertEqual(headers["server"], "bzot/1.1.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -931,7 +931,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/1.0.1")
+                self.assertEqual(headers.get("server"), "bzot/1.1.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
@@ -3253,6 +3253,179 @@ class BzotVhostsIntegrationTest(unittest.TestCase):
                 proc2.send_signal(signal.SIGTERM)
                 _, err2 = proc2.communicate(timeout=3)
             self.assertEqual(proc2.returncode, 0, err2)
+
+
+class BzotIPv6Test(unittest.TestCase):
+    # Checks whether the host kernel/sandbox allows binding IPv6 loopback (::1).
+    @staticmethod
+    def ipv6_loopback_available() -> bool:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+                s.bind(("::1", 0))
+                return True
+        except OSError:
+            return False
+
+    # Finds a free TCP port on the requested address family/host.
+    @staticmethod
+    def find_free_port_family(family: int, bind_host: str) -> int:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            if family == socket.AF_INET6 and bind_host == "::":
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind((bind_host, 0))
+            return s.getsockname()[1]
+
+    # Waits until a TCP port accepts connections on the given family and host.
+    @staticmethod
+    def wait_listen(family: int, host: str, port: int, proc: subprocess.Popen[str]) -> None:
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"bzot exited early: {proc.stderr.read()}")
+            try:
+                with socket.create_connection((host, port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError(f"bzot did not open {host}:{port}")
+
+    # Sends a raw HTTP request over AF_INET or AF_INET6 and returns parsed response.
+    @staticmethod
+    def send_raw_family(family: int, host: str, port: int, payload: bytes) -> tuple[str, dict[str, str], bytes]:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.settimeout(3.0)
+            s.connect((host, port))
+            s.sendall(payload)
+            return parse_response(recv_all(s))
+
+    # Testing -I formatting for [::]:port, IPv6-only ::1, dual-stack ::, and IPv6 TLS.
+    def test_ipv6_and_dual_stack_serving(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.html"), "wb") as f:
+                f.write(b"<h1>IPv6 OK</h1>\n")
+            conf_path = os.path.join(tmp, "v6.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(f"[server]\nbind = ::\nport = 8081\ndocroot = {tmp}\n")
+
+            ins = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertEqual(ins.returncode, 0, ins.stderr)
+            self.assertIn("Listen            : [::]:8081 (http)", ins.stdout)
+
+            if not self.ipv6_loopback_available():
+                self.skipTest("IPv6 loopback (::1) not available in this environment")
+
+            # 1. Specific IPv6 bind (::1) is IPv6-only and logs /48 anon vs full ::1
+            for log_mode, expected_ip in (("anon", " :: 200 GET /"), ("full", " ::1 200 GET /")):
+                port = self.find_free_port_family(socket.AF_INET6, "::1")
+                proc = subprocess.Popen(
+                    [BZOT_BIN, "-p", str(port), "-b", "::1", "-d", tmp, "-L", log_mode],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.wait_listen(socket.AF_INET6, "::1", port, proc)
+                    st, _, body = self.send_raw_family(
+                        socket.AF_INET6,
+                        "::1",
+                        port,
+                        f"GET / HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n".encode(),
+                    )
+                    self.assertEqual(st, "HTTP/1.1 200 OK")
+                    self.assertIn(b"IPv6 OK", body)
+
+                    st_abs, _, _ = self.send_raw_family(
+                        socket.AF_INET6,
+                        "::1",
+                        port,
+                        f"GET http://[::1]:{port}/ HTTP/1.1\r\nHost: [0:0::1]:{port}\r\n\r\n".encode(),
+                    )
+                    self.assertEqual(st_abs, "HTTP/1.1 200 OK")
+
+                    with self.assertRaises(OSError):
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                            pass
+                finally:
+                    proc.send_signal(signal.SIGTERM)
+                    out, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertIn(f"http://[::1]:{port}", out)
+                self.assertIn(expected_ip, out)
+
+            # 2. Dual-stack wildcard (::) accepts both IPv6 (::1) and IPv4 (127.0.0.1)
+            for log_mode, expected_v4 in (("anon", " 127.0.0.0 200 GET /"), ("full", " 127.0.0.1 200 GET /")):
+                ds_port = self.find_free_port_family(socket.AF_INET6, "::")
+                proc = subprocess.Popen(
+                    [BZOT_BIN, "-p", str(ds_port), "-b", "::", "-d", tmp, "-L", log_mode],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.wait_listen(socket.AF_INET6, "::1", ds_port, proc)
+                    st6, _, _ = self.send_raw_family(
+                        socket.AF_INET6,
+                        "::1",
+                        ds_port,
+                        f"GET / HTTP/1.1\r\nHost: [::1]:{ds_port}\r\n\r\n".encode(),
+                    )
+                    self.assertEqual(st6, "HTTP/1.1 200 OK")
+
+                    st4, _, body4 = self.send_raw_family(
+                        socket.AF_INET,
+                        "127.0.0.1",
+                        ds_port,
+                        f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{ds_port}\r\n\r\n".encode(),
+                    )
+                    self.assertEqual(st4, "HTTP/1.1 200 OK")
+                    self.assertIn(b"IPv6 OK", body4)
+                finally:
+                    proc.send_signal(signal.SIGTERM)
+                    out, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertIn(f"http://[::]:{ds_port}", out)
+                self.assertIn(expected_v4, out)
+
+            # 3. HTTPS over IPv6 when TLS=1
+            if bzot_has_tls():
+                cert_path = os.path.join(tmp, "cert.pem")
+                key_path = os.path.join(tmp, "key.pem")
+                subprocess.run(
+                    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                     "-keyout", key_path, "-out", cert_path, "-days", "1", "-subj", "/CN=localhost"],
+                    check=True,
+                    capture_output=True,
+                )
+                tls_port = self.find_free_port_family(socket.AF_INET6, "::1")
+                proc = subprocess.Popen(
+                    [BZOT_BIN, "-p", str(tls_port), "-b", "::1", "-d", tmp,
+                     "-c", cert_path, "-k", key_path, "-L", "none"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.wait_listen(socket.AF_INET6, "::1", tls_port, proc)
+                    ctx = ssl.create_default_context()
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as raw_sock:
+                        raw_sock.settimeout(3.0)
+                        raw_sock.connect(("::1", tls_port))
+                        with ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls_sock:
+                            tls_sock.sendall(f"GET / HTTP/1.1\r\nHost: [::1]:{tls_port}\r\n\r\n".encode())
+                            st_tls, _, body_tls = parse_response(recv_all(tls_sock))
+                    self.assertEqual(st_tls, "HTTP/1.1 200 OK")
+                    self.assertIn(b"IPv6 OK", body_tls)
+                finally:
+                    proc.send_signal(signal.SIGTERM)
+                    _, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, err)
 
 
 if __name__ == "__main__":

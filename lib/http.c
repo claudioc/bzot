@@ -25,6 +25,7 @@
 #include "http.h"
 #include "net.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -320,6 +321,49 @@ bool http_parse_port(const char *val, int *out_port) {
 bool http_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port) {
   if (raw == NULL || raw[0] == '\0' || out == NULL || out_size == 0) {
     return false;
+  }
+
+  /* Bracketed IPv6 literal: "[addr]" or "[addr]:port" */
+  if (raw[0] == '[') {
+    const char *rbr = strchr(raw + 1, ']');
+    if (rbr == NULL) {
+      return false;
+    }
+    if (rbr[1] == ':') {
+      int port = 0;
+      if (!allow_port || !http_parse_port(rbr + 2, &port)) {
+        return false;
+      }
+    } else if (rbr[1] != '\0') {
+      return false;
+    }
+
+    size_t inner_len = (size_t)(rbr - (raw + 1));
+    if (inner_len == 0 || inner_len >= INET6_ADDRSTRLEN ||
+        memchr(raw + 1, '%', inner_len) != NULL) {
+      return false;
+    }
+    char addr_buf[INET6_ADDRSTRLEN];
+    memcpy(addr_buf, raw + 1, inner_len);
+    addr_buf[inner_len] = '\0';
+
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, addr_buf, &addr6) != 1) {
+      return false;
+    }
+    char canon[INET6_ADDRSTRLEN];
+    if (inet_ntop(AF_INET6, &addr6, canon, (socklen_t)sizeof(canon)) == NULL) {
+      return false;
+    }
+    size_t canon_len = strlen(canon);
+    if (canon_len + 3 > out_size || canon_len + 2 > HTTP_MAX_HOST_NAME) {
+      return false;
+    }
+    out[0] = '[';
+    memcpy(out + 1, canon, canon_len);
+    out[1 + canon_len] = ']';
+    out[2 + canon_len] = '\0';
+    return true;
   }
 
   size_t host_len = 0;

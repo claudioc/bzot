@@ -47,7 +47,7 @@ Built with Zero Overhead & Tracking
 - **Built-in full-text search (`-S`)** ([Full-Text Search Engine](#full-text-search-engine)): In-memory inverted index over `.html` files with BM25-inspired ranking, title/heading/body weighting, Latin-1 accent folding, prefix matching, and JSON snippets at `/search?q=...`, hot-reloadable via `SIGHUP` and inspectable offline via `-I -t`.
 - **Static `_redirects` and `410 Gone` (`-r`)** ([Redirects (`_redirects`)](#redirects-_redirects)): Netlify-style redirect rules (`301`/`302`/`307`/`308`, exact paths, `/*` `:splat` wildcards, query preservation, external targets) and `410 Gone` (with optional custom `410.html`), strictly validated at startup, hidden over HTTP, hot-reloadable via `SIGHUP`, and testable offline via `-I -t`.
 - **Virtual hosts, SNI, and `bzot.conf` (`-f`)** ([Virtual Hosts & SNI](#virtual-hosts--sni-site-host)): Serve multiple independent sites and domain-level redirects from one INI file with per-site docroots, search, redirects, Basic Auth, and TLS/mTLS certificates, rejecting unknown or mismatched `Host:` / SNI requests with `421 Misdirected Request`.
-- **Security and privacy by default** ([Logging and Privacy](#logging-and-privacy)): Built-in bcrypt HTTP Basic Auth (`-A` / `-P`), strict path-traversal and symlink confinement, dotfile hiding, privilege dropping (`-u`), default `/24`-anonymized IPv4 access logs (`-L anon`), and hardened security/privacy headers on every response.
+- **Security and privacy by default** ([Logging and Privacy](#logging-and-privacy)): Built-in bcrypt HTTP Basic Auth (`-A` / `-P`), strict path-traversal and symlink confinement, dotfile hiding, privilege dropping (`-u`), default `/24` IPv4 and `/48` IPv6 anonymized access logs (`-L anon`), and hardened security/privacy headers on every response.
 
 ## Use cases
 
@@ -122,11 +122,11 @@ make clean
 | Flag | `bzot.conf` key | Scope | Default / Description |
 | :--- | :--- | :--- | :--- |
 | `-f <file>` | `-` | CLI | Load `[server]` and optional `[site]` settings from an INI config file |
-| `-b <addr>` | `bind` | `[server]` | IPv4 address to bind to (default: `127.0.0.1`) |
+| `-b <addr>` | `bind` | `[server]` | IPv4 or IPv6 address to bind to (default: `127.0.0.1`; use `::` for dual-stack IPv6 + IPv4) |
 | `-p <port>` | `port` | `[server]` | Port to listen on (default: `8081`) |
 | `-u <user>` | `user` | `[server]` | Drop root privileges to this user after binding socket and loading TLS keys (required when `root`) |
-| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.0.1`) |
-| `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 mask), `errors`, `none`, or `full` |
+| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.1.0`) |
+| `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 and `/48` IPv6 mask), `errors`, `none`, or `full` |
 | `-c <cert.pem>` | `tls_cert` | `[server]` / `[site]` | TLS certificate chain in PEM format (enables HTTPS) |
 | `-k <key.pem>` | `tls_key` | `[server]` / `[site]` | TLS private key in PEM format (required with `-c` / `tls_cert`) |
 | `-a <ca.pem>` | `tls_client_ca` | `[server]` / `[site]` | Require TLS client certificates signed by this CA (mutual TLS) |
@@ -452,8 +452,8 @@ By design, `bzot` never logs `User-Agent`, `Referer`, cookies, `Authorization` h
 
 Choose how client IPs and events are logged with `-L <mode>`:
 
-- **`anon` (default)**: Logs all requests with the last IPv4 octet zeroed (`/24` subnet mask, e.g. `203.0.113.42` -> `203.0.113.0`) so you retain traffic health and `404` visibility without storing identifying IPs.
-- **`errors`**: Logs only `4xx`/`5xx` responses (`400`, `401`, `403`, `404`, `410`, `416`, `421`, `431`, `5xx`), using the same `/24` IPv4 mask while staying silent for normal `200`/`304`/`3xx` traffic.
+- **`anon` (default)**: Logs all requests with the last IPv4 octet zeroed (`/24` subnet mask, e.g. `203.0.113.42` -> `203.0.113.0`, including IPv4 peers on dual-stack `::` sockets) and native IPv6 addresses masked to `/48` (e.g. `2001:db8:abcd:1234::1` -> `2001:db8:abcd::`), so you retain traffic health and `404` visibility without storing identifying IPs.
+- **`errors`**: Logs only `4xx`/`5xx` responses (`400`, `401`, `403`, `404`, `410`, `416`, `421`, `431`, `5xx`), using the same `/24` IPv4 and `/48` IPv6 mask while staying silent for normal `200`/`304`/`3xx` traffic.
 - **`none`**: Disables all per-request access logs (and per-connection timeout lines); only startup, reload, and error diagnostics remain.
 - **`full`**: Logs the raw peer IP (`203.0.113.42`) when needed for debugging or tools like `fail2ban`.
 
@@ -539,7 +539,7 @@ sudo systemctl status bzot
 journalctl -u bzot -f
 ```
 
-For simpler single-site setups, you can replace `-f /etc/bzot/bzot.conf` in `ExecStart` with direct CLI flags (such as `-b 0.0.0.0 -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -S`). Run `sudo systemctl reload bzot` after deploying site updates to trigger a zero-downtime `SIGHUP` reload of search indexes and redirect rules.
+For simpler single-site setups, you can replace `-f /etc/bzot/bzot.conf` in `ExecStart` with direct CLI flags (such as `-b :: -p 443 -d /var/www/site -c /etc/bzot/origin.pem -k /etc/bzot/origin.key -S` for dual-stack IPv6 + IPv4, or `-b 0.0.0.0` for IPv4-only). Run `sudo systemctl reload bzot` after deploying site updates to trigger a zero-downtime `SIGHUP` reload of search indexes and redirect rules.
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
@@ -556,7 +556,7 @@ On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TC
   Each accepted connection forks a child process, giving strict per-connection isolation and zero-lock Copy-on-Write sharing for `-S` and `-r`, at the cost of `fork()` overhead (~1,600 to 2,200 req/s in local HTTP benchmarks) and a hard cap of `64` concurrent workers (`503 Service Unavailable` over HTTP when full; closed before handshake over TLS). It is not meant for thousands of concurrent idle/slow connections or WebSockets.
 - **HTTP protocol & networking**:
   - Speaks HTTP/1.1 with `Connection: close` only (no HTTP Keep-Alive, HTTP/2, or HTTP/3).
-  - Listens on IPv4 only (`AF_INET`); no IPv6 listener yet.
+  - Binds a single listening socket configured via `-b` / `bind` (IPv4, IPv6, or dual-stack `::`; no multiple `-b` listeners in one process).
   - Supports `GET` and `HEAD` static serving only (`405` otherwise); no CGI/FastCGI or dynamic upstreams.
   - No multi-range responses (`multipart/byteranges`; multi-range `Range:` headers fall back to `200 OK`) and no on-the-fly compression (only pre-compressed `<file>.br` and `<file>.gz` companions on disk are served).
   - Security headers (`X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`) are always sent and cannot be toggled off, so served pages cannot be framed.

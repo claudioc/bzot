@@ -26,8 +26,8 @@
 #include "auth.h"
 #include "fs.h"
 #include "http.h"
+#include "net.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -163,11 +163,9 @@ bool config_parse_port(const char *val, int *out_port) {
 }
 
 bool config_validate_bind_addr(const char *val) {
-  if (val == NULL || val[0] == '\0') {
-    return false;
-  }
-  struct in_addr addr;
-  return inet_pton(AF_INET, val, &addr) == 1;
+  struct sockaddr_storage ss;
+  socklen_t ss_len = 0;
+  return net_parse_sockaddr(val, 1, &ss, &ss_len, NULL);
 }
 
 bool config_validate_server_id(const char *val) {
@@ -234,6 +232,10 @@ const char *config_log_mode_name(log_mode_t mode) {
 }
 
 bool config_normalize_host(const char *raw, char *out, size_t out_size, bool allow_port) {
+  /* [site ...] virtual host headers only allow DNS/IPv4 hostnames, not [IPv6]. */
+  if (raw == NULL || raw[0] == '[') {
+    return false;
+  }
   return http_normalize_host(raw, out, out_size, allow_port);
 }
 
@@ -546,7 +548,7 @@ static bool assign_key_value(config_doc_t *doc,
     }
     case CONFIG_KEY_BIND:
       if (!config_validate_bind_addr(val)) {
-        fprintf(stderr, "%s:%zu: invalid IPv4 bind address '%s'\n", src_name, line_no, val);
+        fprintf(stderr, "%s:%zu: invalid bind address '%s'\n", src_name, line_no, val);
         return false;
       }
       doc->bind_addr = strdup(val);

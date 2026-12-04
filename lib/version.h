@@ -20,6 +20,6 @@
 #ifndef BZOT_VERSION_H
 #define BZOT_VERSION_H
 
-#define BZOT_VERSION "1.0.1"
+#define BZOT_VERSION "1.1.0"
 
 #endif /* BZOT_VERSION_H */

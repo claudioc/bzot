@@ -19,7 +19,11 @@
  */
 #include "net.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -92,5 +96,140 @@ void net_conn_close(net_conn_t *conn) {
   if (conn->fd >= 0) {
     close(conn->fd);
     conn->fd = -1;
+  }
+}
+
+/* Returns true if addr6 is an IPv4-mapped IPv6 address (::ffff:a.b.c.d). */
+static bool is_ipv4_mapped(const struct in6_addr *addr6) {
+  static const unsigned char prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+  return memcmp(addr6->s6_addr, prefix, sizeof(prefix)) == 0;
+}
+
+bool net_parse_sockaddr(const char *ip,
+                        int port,
+                        struct sockaddr_storage *out_addr,
+                        socklen_t *out_len,
+                        bool *out_dual_stack) {
+  if (ip == NULL || ip[0] == '\0' || strchr(ip, '%') != NULL || out_addr == NULL ||
+      out_len == NULL || port < 0 || port > 65535) {
+    return false;
+  }
+
+  memset(out_addr, 0, sizeof(*out_addr));
+  if (out_dual_stack != NULL) {
+    *out_dual_stack = false;
+  }
+
+  struct sockaddr_in sin;
+  memset(&sin, 0, sizeof(sin));
+  if (inet_pton(AF_INET, ip, &sin.sin_addr) == 1) {
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)port);
+    memcpy(out_addr, &sin, sizeof(sin));
+    *out_len = (socklen_t)sizeof(sin);
+    return true;
+  }
+
+  struct sockaddr_in6 sin6;
+  memset(&sin6, 0, sizeof(sin6));
+  if (inet_pton(AF_INET6, ip, &sin6.sin6_addr) == 1) {
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons((uint16_t)port);
+    memcpy(out_addr, &sin6, sizeof(sin6));
+    *out_len = (socklen_t)sizeof(sin6);
+    if (out_dual_stack != NULL) {
+      *out_dual_stack = (IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) != 0);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+void net_sockaddr_to_ip(const struct sockaddr *sa, char *out, size_t out_size) {
+  if (out == NULL || out_size < 2) {
+    return;
+  }
+  if (sa == NULL) {
+    strcpy(out, "-");
+    return;
+  }
+
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)out_size) == NULL) {
+      strcpy(out, "-");
+    }
+    return;
+  }
+
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+    if (is_ipv4_mapped(&sin6->sin6_addr)) {
+      struct in_addr v4;
+      memcpy(&v4, &sin6->sin6_addr.s6_addr[12], 4);
+      if (inet_ntop(AF_INET, &v4, out, (socklen_t)out_size) == NULL) {
+        strcpy(out, "-");
+      }
+      return;
+    }
+    if (inet_ntop(AF_INET6, &sin6->sin6_addr, out, (socklen_t)out_size) == NULL) {
+      strcpy(out, "-");
+    }
+    return;
+  }
+
+  strcpy(out, "-");
+}
+
+void net_anonymize_ip(const char *ip, char *out, size_t out_size) {
+  if (out == NULL || out_size < 2) {
+    return;
+  }
+  if (ip == NULL || ip[0] == '\0') {
+    strcpy(out, "-");
+    return;
+  }
+
+  struct in_addr v4;
+  if (inet_pton(AF_INET, ip, &v4) == 1) {
+    unsigned char *b = (unsigned char *)&v4;
+    b[3] = 0;
+    if (inet_ntop(AF_INET, &v4, out, (socklen_t)out_size) == NULL) {
+      strcpy(out, "-");
+    }
+    return;
+  }
+
+  struct in6_addr v6;
+  if (inet_pton(AF_INET6, ip, &v6) == 1) {
+    if (is_ipv4_mapped(&v6)) {
+      struct in_addr mapped;
+      memcpy(&mapped, &v6.s6_addr[12], 4);
+      ((unsigned char *)&mapped)[3] = 0;
+      if (inet_ntop(AF_INET, &mapped, out, (socklen_t)out_size) == NULL) {
+        strcpy(out, "-");
+      }
+      return;
+    }
+    memset(&v6.s6_addr[6], 0, 10);
+    if (inet_ntop(AF_INET6, &v6, out, (socklen_t)out_size) == NULL) {
+      strcpy(out, "-");
+    }
+    return;
+  }
+
+  strcpy(out, "-");
+}
+
+void net_format_endpoint(const char *ip, int port, char *out, size_t out_size) {
+  if (out == NULL || out_size == 0) {
+    return;
+  }
+  const char *addr = (ip != NULL && ip[0] != '\0') ? ip : "-";
+  if (strchr(addr, ':') != NULL) {
+    snprintf(out, out_size, "[%s]:%d", addr, port);
+  } else {
+    snprintf(out, out_size, "%s:%d", addr, port);
   }
 }
