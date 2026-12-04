@@ -187,6 +187,19 @@ bool config_validate_server_id(const char *val) {
   return true;
 }
 
+bool config_validate_user(const char *val) {
+  if (val == NULL || val[0] == '\0') {
+    return false;
+  }
+  for (const char *p = val; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c <= 0x20 || c >= 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool config_parse_log_mode(const char *val, log_mode_t *out_mode) {
   if (val == NULL || out_mode == NULL) {
     return false;
@@ -346,6 +359,23 @@ static void free_site_entry(site_entry_t *site) {
   free(site->tls_client_ca);
 }
 
+/* Rejects empty path values and resolves val relative to base_dir. */
+static bool assign_resolved_path(const char *key_name,
+                                 const char *val,
+                                 const char *base_dir,
+                                 size_t line_no,
+                                 const char *src_name,
+                                 char **owned_out,
+                                 const char **view_out) {
+  if (val[0] == '\0') {
+    fprintf(stderr, "%s:%zu: %s cannot be empty\n", src_name, line_no, key_name);
+    return false;
+  }
+  *owned_out = resolve_config_path(base_dir, val);
+  *view_out = *owned_out;
+  return *owned_out != NULL;
+}
+
 /* Validates and stores a site/shared key/value pair into target_site. */
 static bool assign_site_key(site_entry_t *site,
                             config_key_id_t kid,
@@ -355,13 +385,8 @@ static bool assign_site_key(site_entry_t *site,
                             const char *src_name) {
   switch (kid) {
     case CONFIG_KEY_DOCROOT:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: docroot cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->docroot = resolve_config_path(base_dir, val);
-      site->view.docroot = site->docroot;
-      return site->docroot != NULL;
+      return assign_resolved_path(
+          "docroot", val, base_dir, line_no, src_name, &site->docroot, &site->view.docroot);
     case CONFIG_KEY_REDIRECT: {
       if (!http_is_valid_http_url(val)) {
         fprintf(stderr,
@@ -402,15 +427,7 @@ static bool assign_site_key(site_entry_t *site,
       return true;
     }
     case CONFIG_KEY_REDIRECT_STATUS:
-      if (strcmp(val, "301") == 0) {
-        site->view.redirect_status = 301;
-      } else if (strcmp(val, "302") == 0) {
-        site->view.redirect_status = 302;
-      } else if (strcmp(val, "307") == 0) {
-        site->view.redirect_status = 307;
-      } else if (strcmp(val, "308") == 0) {
-        site->view.redirect_status = 308;
-      } else {
+      if (!http_parse_redirect_status(val, false, &site->view.redirect_status)) {
         fprintf(stderr,
                 "%s:%zu: invalid redirect_status '%s' (expected 301, 302, 307, or 308)\n",
                 src_name,
@@ -420,37 +437,22 @@ static bool assign_site_key(site_entry_t *site,
       }
       return true;
     case CONFIG_KEY_TLS_CERT:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_cert cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->tls_cert = resolve_config_path(base_dir, val);
-      site->view.tls_cert = site->tls_cert;
-      return site->tls_cert != NULL;
+      return assign_resolved_path(
+          "tls_cert", val, base_dir, line_no, src_name, &site->tls_cert, &site->view.tls_cert);
     case CONFIG_KEY_TLS_KEY:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_key cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->tls_key = resolve_config_path(base_dir, val);
-      site->view.tls_key = site->tls_key;
-      return site->tls_key != NULL;
+      return assign_resolved_path(
+          "tls_key", val, base_dir, line_no, src_name, &site->tls_key, &site->view.tls_key);
     case CONFIG_KEY_TLS_CLIENT_CA:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: tls_client_ca cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->tls_client_ca = resolve_config_path(base_dir, val);
-      site->view.tls_client_ca = site->tls_client_ca;
-      return site->tls_client_ca != NULL;
+      return assign_resolved_path("tls_client_ca",
+                                  val,
+                                  base_dir,
+                                  line_no,
+                                  src_name,
+                                  &site->tls_client_ca,
+                                  &site->view.tls_client_ca);
     case CONFIG_KEY_AUTH_FILE:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: auth_file cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->auth_file = resolve_config_path(base_dir, val);
-      site->view.auth_file = site->auth_file;
-      return site->auth_file != NULL;
+      return assign_resolved_path(
+          "auth_file", val, base_dir, line_no, src_name, &site->auth_file, &site->view.auth_file);
     case CONFIG_KEY_AUTH_REALM:
       if (!auth_validate_realm(val)) {
         fprintf(stderr,
@@ -474,13 +476,13 @@ static bool assign_site_key(site_entry_t *site,
       }
       return true;
     case CONFIG_KEY_REDIRECTS:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: redirects cannot be empty\n", src_name, line_no);
-        return false;
-      }
-      site->redirects_file = resolve_config_path(base_dir, val);
-      site->view.redirects_file = site->redirects_file;
-      return site->redirects_file != NULL;
+      return assign_resolved_path("redirects",
+                                  val,
+                                  base_dir,
+                                  line_no,
+                                  src_name,
+                                  &site->redirects_file,
+                                  &site->view.redirects_file);
     case CONFIG_KEY_PRECOMPRESSED:
       if (!parse_bool_value(val, &site->view.enable_precompressed)) {
         fprintf(stderr,
@@ -567,16 +569,9 @@ static bool assign_key_value(config_doc_t *doc,
       doc->server_identity = strdup(val);
       return doc->server_identity != NULL;
     case CONFIG_KEY_USER:
-      if (val[0] == '\0') {
-        fprintf(stderr, "%s:%zu: user cannot be empty\n", src_name, line_no);
+      if (!config_validate_user(val)) {
+        fprintf(stderr, "%s:%zu: invalid user name '%s'\n", src_name, line_no, val);
         return false;
-      }
-      for (const char *p = val; *p != '\0'; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c <= 0x20 || c >= 0x7F) {
-          fprintf(stderr, "%s:%zu: invalid user name '%s'\n", src_name, line_no, val);
-          return false;
-        }
       }
       doc->user = strdup(val);
       return doc->user != NULL;

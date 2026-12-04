@@ -97,6 +97,13 @@ bool http_is_path_safe(unsigned char c);
 bool http_append_encoded(char *out, size_t out_size, size_t *pos, unsigned char c, bool keep);
 
 /*
+ * Appends '?' followed by raw query (preserving RFC 3986 pchar, '/', '?', and
+ * '%', while percent-encoding any other bytes) onto out[0..out_size) at *pos.
+ * No-op returning true when query is NULL or empty. Returns false on overflow.
+ */
+bool http_append_encoded_query(char *out, size_t out_size, size_t *pos, const char *query);
+
+/*
  * Splits an origin-form request target ("/path[?query][#frag]") of target_len
  * bytes: URL-decodes and validates the path into out_path, and copies the raw
  * query (without '?' or '#') into out_query. Returns 0 on success, -1 on
@@ -108,6 +115,28 @@ int http_split_target(const char *target,
                       size_t path_size,
                       char *out_query,
                       size_t query_size);
+
+/*
+ * Parses an absolute HTTP(S) URL ("http(s)://host[:port][/path][?query][#frag]")
+ * of url_len bytes: normalizes the authority (lowercased host, optional ':port'
+ * validated and stripped, no userinfo) into out_host, URL-decodes the path
+ * (defaulting to "/" when omitted) into out_path, and copies the raw query
+ * (without '?' or '#') into out_query. Returns 0 on success, -1 on error.
+ */
+int http_parse_url(const char *url,
+                   size_t url_len,
+                   char *out_host,
+                   size_t host_size,
+                   char *out_path,
+                   size_t path_size,
+                   char *out_query,
+                   size_t query_size);
+
+/*
+ * Parses a redirect status token ("301", "302", "307", "308", plus "410" when
+ * allow_gone is true) into *out_status. Returns false on unsupported tokens.
+ */
+bool http_parse_redirect_status(const char *tok, bool allow_gone, int *out_status);
 
 /* Parses a port string strictly as ASCII digits in [1..65535]. */
 bool http_parse_port(const char *val, int *out_port);

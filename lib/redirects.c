@@ -81,26 +81,6 @@ static bool is_splat_safe(unsigned char c) {
   return strchr("-._~/", c) != NULL && c != '\0';
 }
 
-/* Parses status token; accepts strictly 301, 302, 307, 308, or 410. */
-static int parse_status_token(const char *tok) {
-  if (strcmp(tok, "301") == 0) {
-    return 301;
-  }
-  if (strcmp(tok, "302") == 0) {
-    return 302;
-  }
-  if (strcmp(tok, "307") == 0) {
-    return 307;
-  }
-  if (strcmp(tok, "308") == 0) {
-    return 308;
-  }
-  if (strcmp(tok, "410") == 0) {
-    return 410;
-  }
-  return -1;
-}
-
 /* Appends a single rule to tbl, growing rules array as needed. */
 static bool redirect_table_push(redirect_table_t *tbl, const redirect_rule_t *rule) {
   if (tbl->count >= REDIRECTS_MAX_RULES) {
@@ -247,16 +227,13 @@ static bool parse_rule_line(redirect_table_t *tbl,
   size_t match_src_len = strlen(decoded_src);
 
   int status = 301;
-  if (ntok >= 3) {
-    status = parse_status_token(tok[2]);
-    if (status < 0) {
-      fprintf(stderr,
-              "Error: %s:%zu: unsupported status '%s' (allowed: 301, 302, 307, 308, 410)\n",
-              source_name,
-              line_no,
-              tok[2]);
-      return false;
-    }
+  if (ntok >= 3 && !http_parse_redirect_status(tok[2], true, &status)) {
+    fprintf(stderr,
+            "Error: %s:%zu: unsupported status '%s' (allowed: 301, 302, 307, 308, 410)\n",
+            source_name,
+            line_no,
+            tok[2]);
+    return false;
   }
 
   redirect_rule_t rule;
@@ -647,18 +624,17 @@ static bool build_rule_location(const redirect_rule_t *rule,
   }
 
   if (!rule->drop_query && req_query != NULL && req_query[0] != '\0') {
-    char qbuf[REDIRECTS_MAX_LOCATION];
-    size_t qpos = 0;
-    qbuf[qpos++] = '?';
-    for (const unsigned char *q = (const unsigned char *)req_query; *q != '\0'; q++) {
-      bool safe = http_is_path_safe(*q) || *q == '?' || *q == '%';
-      if (!http_append_encoded(qbuf, sizeof(qbuf), &qpos, *q, safe)) {
+    char *frag = strchr(out, '#');
+    if (frag == NULL) {
+      if (!http_append_encoded_query(out, cap, &pos, req_query)) {
         return false;
       }
-    }
-
-    char *frag = strchr(out, '#');
-    if (frag != NULL) {
+    } else {
+      char qbuf[REDIRECTS_MAX_LOCATION];
+      size_t qpos = 0;
+      if (!http_append_encoded_query(qbuf, sizeof(qbuf), &qpos, req_query)) {
+        return false;
+      }
       size_t frag_off = (size_t)(frag - out);
       size_t frag_len = pos - frag_off;
       if (pos + qpos >= cap) {
@@ -667,10 +643,6 @@ static bool build_rule_location(const redirect_rule_t *rule,
       memmove(out + frag_off + qpos, out + frag_off, frag_len + 1);
       memcpy(out + frag_off, qbuf, qpos);
       pos += qpos;
-    } else {
-      if (!loc_append_raw(out, cap, &pos, qbuf, qpos)) {
-        return false;
-      }
     }
   }
 

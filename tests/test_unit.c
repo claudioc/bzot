@@ -1945,6 +1945,54 @@ static void test_dry_helpers(void) {
   const char *t3 = "/ok?bad ctrl=1";
   assert(http_split_target(t3, strlen(t3), path, sizeof(path), query, sizeof(query)) == -1);
 
+  char uhost[HTTP_MAX_HOST_NAME + 1];
+  const char *u1 = "HTTPS://Example.COM:8443/my%20docs?q=1#frag";
+  assert(http_parse_url(u1, strlen(u1), uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == 0);
+  assert(strcmp(uhost, "example.com") == 0);
+  assert(strcmp(path, "/my docs") == 0);
+  assert(strcmp(query, "q=1") == 0);
+
+  const char *u2 = "http://sub.test?a=1#h";
+  assert(http_parse_url(u2, strlen(u2), uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == 0);
+  assert(strcmp(uhost, "sub.test") == 0 && strcmp(path, "/") == 0 && strcmp(query, "a=1") == 0);
+
+  const char *u3 = "http://sub.test";
+  assert(http_parse_url(u3, strlen(u3), uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == 0);
+  assert(strcmp(uhost, "sub.test") == 0 && strcmp(path, "/") == 0 && query[0] == '\0');
+
+  assert(http_parse_url("ftp://a.test/", 13, uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == -1);
+  assert(http_parse_url("http://u:p@a.test/", 18, uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == -1);
+  assert(http_parse_url("http:///", 8, uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == -1);
+  assert(http_parse_url("http://a.test:0/", 16, uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == -1);
+  assert(http_parse_url("http://a.test/%ZZ", 17, uhost, sizeof(uhost), path, sizeof(path), query, sizeof(query)) == -1);
+
+  char qout[64];
+  size_t qpos = 0;
+  strcpy(qout, "/base");
+  qpos = 5;
+  assert(http_append_encoded_query(qout, sizeof(qout), &qpos, NULL));
+  assert(http_append_encoded_query(qout, sizeof(qout), &qpos, ""));
+  assert(strcmp(qout, "/base") == 0);
+  assert(http_append_encoded_query(qout, sizeof(qout), &qpos, "a=1&b=hello%20?c"));
+  assert(strcmp(qout, "/base?a=1&b=hello%20?c") == 0);
+  assert(!http_append_encoded_query(qout, qpos + 2, &qpos, "x"));
+
+  int rstatus = 0;
+  assert(http_parse_redirect_status("301", false, &rstatus) && rstatus == 301);
+  assert(http_parse_redirect_status("302", false, &rstatus) && rstatus == 302);
+  assert(http_parse_redirect_status("307", false, &rstatus) && rstatus == 307);
+  assert(http_parse_redirect_status("308", false, &rstatus) && rstatus == 308);
+  assert(!http_parse_redirect_status("410", false, &rstatus));
+  assert(http_parse_redirect_status("410", true, &rstatus) && rstatus == 410);
+  assert(!http_parse_redirect_status("200", true, &rstatus));
+  assert(!http_parse_redirect_status("404", true, &rstatus));
+
+  assert(config_validate_user("nobody"));
+  assert(config_validate_user("_www"));
+  assert(!config_validate_user(""));
+  assert(!config_validate_user("bad user"));
+  assert(!config_validate_user(NULL));
+
   char tmp_template[] = "/tmp/bzot_fs_XXXXXX";
   char *tmpdir = mkdtemp(tmp_template);
   assert(tmpdir != NULL);

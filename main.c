@@ -922,84 +922,80 @@ static bool run_inspect_search_query(const search_index_t *idx,
   return true;
 }
 
-/*
- * Splits an http(s)://host[:port][/path][?query][#frag] URL for -I -t in
- * virtual-host mode.
- */
-static bool parse_inspect_vhost_url(const char *url,
-                                    char *out_host,
-                                    size_t host_size,
-                                    char *out_path,
-                                    size_t path_size,
-                                    char *out_query,
-                                    size_t query_size)
+/* Resolves optional TLS cert, key, and client CA paths via inspect_resolve_file(). */
+static bool inspect_resolve_tls_paths(const char *cert,
+                                      const char *key,
+                                      const char *ca,
+                                      char cert_real[PATH_MAX],
+                                      char key_real[PATH_MAX],
+                                      char ca_real[PATH_MAX])
 {
-  size_t scheme_len = 0;
-  if (strncmp(url, "http://", 7) == 0)
+  if (cert != NULL && !inspect_resolve_file("tls_cert", cert, cert_real, PATH_MAX))
   {
-    scheme_len = 7;
-  }
-  else if (strncmp(url, "https://", 8) == 0)
-  {
-    scheme_len = 8;
-  }
-  else
-  {
-    fprintf(stderr, "Test URL '%s' in [site] mode must start with 'http://' or 'https://'\n", url);
     return false;
   }
-
-  const char *auth_start = url + scheme_len;
-  const char *p = auth_start;
-  while (*p != '\0' && *p != '/' && *p != '?' && *p != '#')
+  if (key != NULL && !inspect_resolve_file("tls_key", key, key_real, PATH_MAX))
   {
-    p++;
-  }
-  size_t hlen = (size_t)(p - auth_start);
-  if (hlen == 0 || hlen > CONFIG_MAX_HOST_LEN + 6)
-  {
-    fprintf(stderr, "Invalid host in test URL '%s'\n", url);
     return false;
   }
-
-  char raw_host[CONFIG_MAX_HOST_LEN + 8];
-  memcpy(raw_host, auth_start, hlen);
-  raw_host[hlen] = '\0';
-  if (!config_normalize_host(raw_host, out_host, host_size, true))
+  if (ca != NULL && !inspect_resolve_file("tls_client_ca", ca, ca_real, PATH_MAX))
   {
-    fprintf(stderr, "Invalid host '%s' in test URL '%s'\n", raw_host, url);
     return false;
-  }
-
-  if (*p == '/')
-  {
-    if (http_split_target(p, strlen(p), out_path, path_size, out_query, query_size) != 0)
-    {
-      fprintf(stderr, "Invalid path/query in test URL '%s'\n", url);
-      return false;
-    }
-  }
-  else
-  {
-    char synthetic[HTTP_MAX_PATH + 1];
-    size_t rem = strlen(p);
-    if (rem >= HTTP_MAX_PATH)
-    {
-      fprintf(stderr, "Test URL '%s' exceeds maximum path length\n", url);
-      return false;
-    }
-    synthetic[0] = '/';
-    if (rem > 0)
-    {
-      memcpy(synthetic + 1, p, rem);
-    }
-    if (http_split_target(synthetic, rem + 1, out_path, path_size, out_query, query_size) != 0)
-    {
-      fprintf(stderr, "Invalid query in test URL '%s'\n", url);
-      return false;
-    }
   }
   return true;
+}
+
+/* Prints resolved TLS cert/key and client CA paths for `-I` inspection. */
+static void print_inspect_tls_paths(bool shared,
+                                    const char *cert,
+                                    const char *cert_real,
+                                    const char *key_real,
+                                    const char *ca,
+                                    const char *ca_real)
+{
+  if (cert != NULL)
+  {
+    printf(shared ? "  Shared TLS cert   : %s\n  Shared TLS key    : %s\n"
+                  : "  TLS cert          : %s\n  TLS key           : %s\n",
+           cert_real,
+           key_real);
+  }
+  if (ca != NULL)
+  {
+    printf(shared ? "  Shared client CA  : %s\n" : "  TLS client CA     : %s\n", ca_real);
+  }
+}
+
+/* Tests (path, query) against tbl for `-I -t`, returning 1 on match, 0 on miss, -1 on error. */
+static int inspect_test_redirects(const redirect_table_t *tbl,
+                                  const char *test_input,
+                                  const char *path,
+                                  const char *query)
+{
+  redirect_match_t match;
+  int rc = redirects_match(tbl, path, (query != NULL && query[0] != '\0') ? query : NULL, &match);
+  if (rc < 0)
+  {
+    fprintf(stderr, "Test: \"%s\" -> error (Location exceeds max length)\n", test_input);
+    return -1;
+  }
+  if (rc == 0)
+  {
+    return 0;
+  }
+  if (match.status == 410)
+  {
+    printf("Test: \"%s\" -> 410 Gone (line %zu)\n", test_input, match.rule_line);
+  }
+  else
+  {
+    printf("Test: \"%s\" -> %d %s (line %zu)\n",
+           test_input,
+           match.status,
+           match.location,
+           match.rule_line);
+  }
+  return 1;
 }
 
 /* Runs `bzot -I` dry-run inspection when [site] virtual hosts are configured. */
@@ -1022,19 +1018,12 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
   char shared_cert_real[PATH_MAX] = "";
   char shared_key_real[PATH_MAX] = "";
   char shared_ca_real[PATH_MAX] = "";
-  if (cfg->tls_cert != NULL &&
-      !inspect_resolve_file("tls_cert", cfg->tls_cert, shared_cert_real, sizeof(shared_cert_real)))
-  {
-    return EXIT_FAILURE;
-  }
-  if (cfg->tls_key != NULL &&
-      !inspect_resolve_file("tls_key", cfg->tls_key, shared_key_real, sizeof(shared_key_real)))
-  {
-    return EXIT_FAILURE;
-  }
-  if (cfg->tls_client_ca != NULL &&
-      !inspect_resolve_file(
-          "tls_client_ca", cfg->tls_client_ca, shared_ca_real, sizeof(shared_ca_real)))
+  if (!inspect_resolve_tls_paths(cfg->tls_cert,
+                                 cfg->tls_key,
+                                 cfg->tls_client_ca,
+                                 shared_cert_real,
+                                 shared_key_real,
+                                 shared_ca_real))
   {
     return EXIT_FAILURE;
   }
@@ -1055,17 +1044,12 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
          config_log_mode_name(cfg->log_mode),
          (cfg->send_server_header && cfg->server_identity != NULL) ? cfg->server_identity
                                                                    : "(disabled)");
-  if (cfg->tls_cert != NULL)
-  {
-    printf("  Shared TLS cert   : %s\n"
-           "  Shared TLS key    : %s\n",
-           shared_cert_real,
-           shared_key_real);
-  }
-  if (cfg->tls_client_ca != NULL)
-  {
-    printf("  Shared client CA  : %s\n", shared_ca_real);
-  }
+  print_inspect_tls_paths(true,
+                          cfg->tls_cert,
+                          shared_cert_real,
+                          shared_key_real,
+                          cfg->tls_client_ca,
+                          shared_ca_real);
 
   for (size_t i = 0; i < site_count; i++)
   {
@@ -1073,19 +1057,8 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
     char cert_real[PATH_MAX] = "";
     char key_real[PATH_MAX] = "";
     char ca_real[PATH_MAX] = "";
-
-    if (s->tls_cert != NULL &&
-        !inspect_resolve_file("tls_cert", s->tls_cert, cert_real, sizeof(cert_real)))
-    {
-      return EXIT_FAILURE;
-    }
-    if (s->tls_key != NULL &&
-        !inspect_resolve_file("tls_key", s->tls_key, key_real, sizeof(key_real)))
-    {
-      return EXIT_FAILURE;
-    }
-    if (s->tls_client_ca != NULL &&
-        !inspect_resolve_file("tls_client_ca", s->tls_client_ca, ca_real, sizeof(ca_real)))
+    if (!inspect_resolve_tls_paths(
+            s->tls_cert, s->tls_key, s->tls_client_ca, cert_real, key_real, ca_real))
     {
       return EXIT_FAILURE;
     }
@@ -1165,27 +1138,26 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
       }
     }
 
-    if (s->tls_cert != NULL)
-    {
-      printf("  TLS cert          : %s\n"
-             "  TLS key           : %s\n",
-             cert_real,
-             key_real);
-    }
-    if (s->tls_client_ca != NULL)
-    {
-      printf("  TLS client CA     : %s\n", ca_real);
-    }
+    print_inspect_tls_paths(false, s->tls_cert, cert_real, key_real, s->tls_client_ca, ca_real);
   }
 
   if (test_input != NULL)
   {
-    char host[CONFIG_MAX_HOST_LEN + 1];
+    char host[HTTP_MAX_HOST_NAME + 1];
     char path[HTTP_MAX_PATH];
     char query[HTTP_MAX_PATH];
-    if (!parse_inspect_vhost_url(
-            test_input, host, sizeof(host), path, sizeof(path), query, sizeof(query)))
+    if (http_parse_url(test_input,
+                       strlen(test_input),
+                       host,
+                       sizeof(host),
+                       path,
+                       sizeof(path),
+                       query,
+                       sizeof(query)) != 0)
     {
+      fprintf(stderr,
+              "Invalid test URL '%s' in [site] mode (expected http(s)://host[/path][?query])\n",
+              test_input);
       return EXIT_FAILURE;
     }
 
@@ -1211,27 +1183,13 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
 
     if (matched->redirects != NULL)
     {
-      redirect_match_t rmatch;
-      int rc = redirects_match(matched->redirects, path, query[0] != '\0' ? query : NULL, &rmatch);
+      int rc = inspect_test_redirects(matched->redirects, test_input, path, query);
       if (rc < 0)
       {
-        fprintf(stderr, "Test: \"%s\" -> error (Location exceeds max length)\n", test_input);
         return EXIT_FAILURE;
       }
       if (rc == 1)
       {
-        if (rmatch.status == 410)
-        {
-          printf("Test: \"%s\" -> 410 Gone (line %zu)\n", test_input, rmatch.rule_line);
-        }
-        else
-        {
-          printf("Test: \"%s\" -> %d %s (line %zu)\n",
-                 test_input,
-                 rmatch.status,
-                 rmatch.location,
-                 rmatch.rule_line);
-        }
         return EXIT_SUCCESS;
       }
     }
@@ -1297,19 +1255,8 @@ static int run_inspect_mode(const bzot_config_t *cfg,
     char auth_real[PATH_MAX] = "";
     char redir_real[PATH_MAX] = "";
 
-    if (cfg->tls_cert != NULL &&
-        !inspect_resolve_file("tls_cert", cfg->tls_cert, tls_cert_real, sizeof(tls_cert_real)))
-    {
-      return EXIT_FAILURE;
-    }
-    if (cfg->tls_key != NULL &&
-        !inspect_resolve_file("tls_key", cfg->tls_key, tls_key_real, sizeof(tls_key_real)))
-    {
-      return EXIT_FAILURE;
-    }
-    if (cfg->tls_client_ca != NULL &&
-        !inspect_resolve_file(
-            "tls_client_ca", cfg->tls_client_ca, tls_ca_real, sizeof(tls_ca_real)))
+    if (!inspect_resolve_tls_paths(
+            cfg->tls_cert, cfg->tls_key, cfg->tls_client_ca, tls_cert_real, tls_key_real, tls_ca_real))
     {
       return EXIT_FAILURE;
     }
@@ -1348,17 +1295,8 @@ static int run_inspect_mode(const bzot_config_t *cfg,
            cfg->enable_precompressed ? "enabled" : "disabled",
            cfg->enable_search ? "enabled" : "disabled",
            (cfg->redirects_file != NULL) ? redir_real : "(none)");
-    if (cfg->tls_cert != NULL)
-    {
-      printf("  TLS cert          : %s\n"
-             "  TLS key           : %s\n",
-             tls_cert_real,
-             tls_key_real);
-    }
-    if (cfg->tls_client_ca != NULL)
-    {
-      printf("  TLS client CA     : %s\n", tls_ca_real);
-    }
+    print_inspect_tls_paths(
+        false, cfg->tls_cert, tls_cert_real, tls_key_real, cfg->tls_client_ca, tls_ca_real);
     if (cfg->auth_file != NULL)
     {
       printf("  Auth file         : %s (realm: \"%s\")\n", auth_real, cfg->auth_realm);
@@ -1457,29 +1395,15 @@ static int run_inspect_mode(const bzot_config_t *cfg,
         return EXIT_FAILURE;
       }
 
-      redirect_match_t match;
-      int rc = redirects_match(tbl, decoded_path, raw_query[0] != '\0' ? raw_query : NULL, &match);
+      int rc = inspect_test_redirects(tbl, test_input, decoded_path, raw_query);
       if (rc < 0)
       {
-        fprintf(stderr, "Test: \"%s\" -> error (Location exceeds max length)\n", test_input);
         redirects_free(tbl);
         return EXIT_FAILURE;
       }
       if (rc == 0)
       {
         printf("Test: \"%s\" -> no match\n", test_input);
-      }
-      else if (match.status == 410)
-      {
-        printf("Test: \"%s\" -> 410 Gone (line %zu)\n", test_input, match.rule_line);
-      }
-      else
-      {
-        printf("Test: \"%s\" -> %d %s (line %zu)\n",
-               test_input,
-               match.status,
-               match.location,
-               match.rule_line);
       }
     }
 
@@ -1627,31 +1551,28 @@ static void handle_connection(int sockfd,
   }
 
   http_request_t req;
+  memset(&req, 0, sizeof(req));
   int parse_err = http_parse_request(buffer, &req);
   mem_secure_zero(buffer, total_read);
   if (parse_err != 0)
   {
-    mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_error(&conn, parse_err, NULL, false, server_header, false);
     access_log(log_mode, client_ip, log_host, parse_err, NULL, NULL);
-    net_conn_close(&conn);
-    return;
+    goto done;
   }
 
   bool is_head = (req.method == HTTP_METHOD_HEAD);
   const char *method_str = (req.method_name[0] != '\0') ? req.method_name : "-";
   const site_runtime_t *site = &sites[0];
-  char norm_host[CONFIG_MAX_HOST_LEN + 1];
+  char norm_host[HTTP_MAX_HOST_NAME + 1];
 
   if (vhost_mode)
   {
-    if (!config_normalize_host(req.host, norm_host, sizeof(norm_host), true))
+    if (!http_normalize_host(req.host, norm_host, sizeof(norm_host), true))
     {
-      mem_secure_zero(req.authorization, sizeof(req.authorization));
       http_send_error(&conn, 421, NULL, is_head, server_header, false);
       access_log(log_mode, client_ip, "-", 421, method_str, req.path);
-      net_conn_close(&conn);
-      return;
+      goto done;
     }
     log_host = norm_host;
 
@@ -1660,28 +1581,23 @@ static void handle_connection(int sockfd,
       const char *sni = tls_conn_servername(conn.tls);
       if (sni == NULL || strcmp(sni, norm_host) != 0)
       {
-        mem_secure_zero(req.authorization, sizeof(req.authorization));
         http_send_error(&conn, 421, NULL, is_head, server_header, false);
         access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
-        net_conn_close(&conn);
-        return;
+        goto done;
       }
     }
 
     site = find_site_for_host(sites, site_count, norm_host);
     if (site == NULL)
     {
-      mem_secure_zero(req.authorization, sizeof(req.authorization));
       http_send_error(&conn, 421, NULL, is_head, server_header, false);
       access_log(log_mode, client_ip, log_host, 421, method_str, req.path);
-      net_conn_close(&conn);
-      return;
+      goto done;
     }
   }
 
   if (site->is_redirect)
   {
-    mem_secure_zero(req.authorization, sizeof(req.authorization));
     char location[HTTP_MAX_LOCATION];
     int out_status = site->redirect_status;
     if (http_build_domain_redirect(site->redirect_url, req.path, req.query, location, sizeof(location)) ==
@@ -1695,19 +1611,16 @@ static void handle_connection(int sockfd,
       http_send_error(&conn, out_status, NULL, is_head, server_header, false);
     }
     access_log(log_mode, client_ip, log_host, out_status, method_str, req.path);
-    net_conn_close(&conn);
-    return;
+    goto done;
   }
 
   /* Verify Basic Auth before path resolution so unauthenticated callers cannot probe paths */
   bool is_private = (site->auth_store != NULL);
   if (is_private && !auth_verify_header(site->auth_store, req.authorization))
   {
-    mem_secure_zero(req.authorization, sizeof(req.authorization));
     http_send_unauthorized(&conn, site->auth_realm, is_head, server_header);
     access_log(log_mode, client_ip, log_host, 401, method_str, req.path);
-    net_conn_close(&conn);
-    return;
+    goto done;
   }
   mem_secure_zero(req.authorization, sizeof(req.authorization));
 
@@ -1727,15 +1640,13 @@ static void handle_connection(int sockfd,
         http_send_redirect(&conn, rmatch.status, rmatch.location, server_header, is_private);
       }
       access_log(log_mode, client_ip, log_host, rmatch.status, method_str, req.path);
-      net_conn_close(&conn);
-      return;
+      goto done;
     }
     if (rrc < 0)
     {
       http_send_error(&conn, 400, NULL, is_head, server_header, is_private);
       access_log(log_mode, client_ip, log_host, 400, method_str, req.path);
-      net_conn_close(&conn);
-      return;
+      goto done;
     }
   }
 
@@ -1747,16 +1658,14 @@ static void handle_connection(int sockfd,
   {
     http_send_error(&conn, 405, NULL, false, server_header, is_private);
     access_log(log_mode, client_ip, log_host, 405, method_str, req.path);
-    net_conn_close(&conn);
-    return;
+    goto done;
   }
 
   if (site->search_idx != NULL && strcmp(req.path, "/search") == 0)
   {
     int status = handle_search_request(&conn, &req, site->search_idx, server_header, is_private);
     access_log(log_mode, client_ip, log_host, status, method_str, req.path);
-    net_conn_close(&conn);
-    return;
+    goto done;
   }
 
   char resolved_path[PATH_MAX];
@@ -1801,6 +1710,9 @@ static void handle_connection(int sockfd,
   }
 
   access_log(log_mode, client_ip, log_host, status, method_str, req.path);
+
+done:
+  mem_secure_zero(req.authorization, sizeof(req.authorization));
   net_conn_close(&conn);
 }
 
@@ -1901,6 +1813,11 @@ int main(int argc, char **argv)
       passwd_user = optarg;
       break;
     case 'u':
+      if (!config_validate_user(optarg))
+      {
+        fprintf(stderr, "Invalid user name: %s\n", optarg);
+        return EXIT_FAILURE;
+      }
       cli_cfg.user = optarg;
       cli_set_user = true;
       break;

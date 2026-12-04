@@ -21,6 +21,11 @@ All notable changes to `bzot` are documented in this file.
 - **`O(1)` redirect lookup (`lib/redirects.c`, `lib/mem.h`)**: Promoted shared `mem_fnv1a_hash()` into `lib/mem.h` and built an `O(1)` exact-rule hash table plus compact splat-rule index in `redirects_parse()` while preserving strict first-match-wins precedence.
 - **Reduced static serving syscalls & span-chunked JSON (`lib/http.h`, `lib/http.c`)**: Added an `lstat()` fast-path for non-symlink `index.html` and direct `O_NOFOLLOW` open for custom `404.html`/`410.html` pages, removed redundant `access(R_OK)` checks, and chunked safe ASCII spans in `json_buf_append_escaped()`.
 
+### Refactoring & Tests
+- **Shared HTTP/config helpers (`lib/http.h`, `lib/http.c`, `lib/redirects.c`, `lib/config.h`, `lib/config.c`)**: Extracted `http_parse_url()`, `http_append_encoded_query()`, `http_parse_redirect_status()`, `config_validate_user()`, and `assign_resolved_path()` to eliminate duplicated URL/query/status parsing and config path validation across modules.
+- **Unified inspection, CLI validation, and connection teardown (`main.c`)**: Shared TLS path resolution/printing and `-I -t` redirect testing across single-site and `[site]` inspection modes, validated `-u` via `config_validate_user()`, and consolidated `handle_connection()` early exits onto a single `done:` cleanup path.
+- **Expanded unit & integration coverage (`tests/test_unit.c`, `tests/test_server.py`)**: Added tests covering all four audit sections, including absolute-form/Host checks, `405` method precedence, encoded `_redirects` sources, non-void HTML5 tags, symlinked `index.html`, large redirect tables, `http_parse_url()`, `http_append_encoded_query()`, and `config_validate_user()`.
+
 ## 1.0.0 - 2026-12-03
 
 ### Features

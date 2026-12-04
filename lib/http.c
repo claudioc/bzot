@@ -452,6 +452,66 @@ int http_split_target(const char *target,
   return 0;
 }
 
+int http_parse_url(const char *url,
+                   size_t url_len,
+                   char *out_host,
+                   size_t host_size,
+                   char *out_path,
+                   size_t path_size,
+                   char *out_query,
+                   size_t query_size) {
+  if (url == NULL || out_host == NULL || host_size == 0 || out_path == NULL || path_size == 0 ||
+      out_query == NULL || query_size == 0 || url_len == 0 || url_len >= HTTP_MAX_PATH) {
+    return -1;
+  }
+
+  size_t scheme_len = 0;
+  if (url_len > 7 && strncasecmp(url, "http://", 7) == 0) {
+    scheme_len = 7;
+  } else if (url_len > 8 && strncasecmp(url, "https://", 8) == 0) {
+    scheme_len = 8;
+  } else {
+    return -1;
+  }
+
+  const char *url_end = url + url_len;
+  const char *auth_start = url + scheme_len;
+  const char *p_abs = auth_start;
+  while (p_abs < url_end && *p_abs != '/' && *p_abs != '?' && *p_abs != '#') {
+    unsigned char c = (unsigned char)*p_abs;
+    if (c <= 0x20 || c >= 0x7F) {
+      return -1;
+    }
+    p_abs++;
+  }
+
+  size_t auth_len = (size_t)(p_abs - auth_start);
+  if (auth_len == 0 || auth_len >= HTTP_MAX_HOST) {
+    return -1;
+  }
+  char raw_host[HTTP_MAX_HOST];
+  memcpy(raw_host, auth_start, auth_len);
+  raw_host[auth_len] = '\0';
+  if (!http_normalize_host(raw_host, out_host, host_size, true)) {
+    return -1;
+  }
+
+  size_t rem = (size_t)(url_end - p_abs);
+  if (rem > 0 && *p_abs == '/') {
+    return http_split_target(p_abs, rem, out_path, path_size, out_query, query_size);
+  }
+
+  char synthetic[HTTP_MAX_PATH + 1];
+  if (rem >= HTTP_MAX_PATH) {
+    return -1;
+  }
+  synthetic[0] = '/';
+  if (rem > 0) {
+    memcpy(synthetic + 1, p_abs, rem);
+  }
+  return http_split_target(synthetic, rem + 1, out_path, path_size, out_query, query_size);
+}
+
 int http_parse_request(const char *raw, http_request_t *req) {
   if (raw == NULL || req == NULL) {
     return 400;
@@ -509,80 +569,30 @@ int http_parse_request(const char *raw, http_request_t *req) {
     return 400;
   }
 
-  const char *path_start = target_start;
-  size_t path_rem = target_len;
-  bool implicit_root = false;
   bool has_abs_host = false;
   char abs_norm_host[HTTP_MAX_HOST_NAME + 1] = "";
 
-  if (target_start[0] != '/') {
-    size_t scheme_len = 0;
-    if (target_len > 7 && strncasecmp(target_start, "http://", 7) == 0) {
-      scheme_len = 7;
-    } else if (target_len > 8 && strncasecmp(target_start, "https://", 8) == 0) {
-      scheme_len = 8;
-    } else {
-      return 400;
-    }
-
-    const char *auth_start = target_start + scheme_len;
-    const char *p_abs = auth_start;
-    while (p_abs < sp2 && *p_abs != '/' && *p_abs != '?' && *p_abs != '#') {
-      unsigned char c = (unsigned char)*p_abs;
-      if (c <= 0x20 || c >= 0x7F) {
-        return 400;
-      }
-      p_abs++;
-    }
-    size_t auth_len = (size_t)(p_abs - auth_start);
-    if (auth_len == 0 || auth_len >= HTTP_MAX_HOST) {
-      return 400; /* empty or overlong authority */
-    }
-    char raw_abs_host[HTTP_MAX_HOST];
-    memcpy(raw_abs_host, auth_start, auth_len);
-    raw_abs_host[auth_len] = '\0';
-    /* Reject userinfo@ and invalid host/port syntax in absolute-form URI (RFC 9110 §4.2.4) */
-    if (!http_normalize_host(raw_abs_host, abs_norm_host, sizeof(abs_norm_host), true)) {
-      return 400;
-    }
-    has_abs_host = true;
-
-    if (p_abs < sp2 && *p_abs == '/') {
-      path_start = p_abs;
-      path_rem = (size_t)(sp2 - p_abs);
-    } else {
-      /* e.g. "GET http://example.com HTTP/1.1" or "GET http://example.com?a=1 HTTP/1.1" */
-      implicit_root = true;
-      path_start = p_abs;
-      path_rem = (size_t)(sp2 - p_abs);
-    }
-  }
-
-  if (implicit_root) {
-    /* Prefix '/' before query/fragment (e.g. "GET http://example.com?a=1 HTTP/1.1"). */
-    char synthetic[HTTP_MAX_PATH + 1];
-    if (path_rem >= HTTP_MAX_PATH) {
-      return 400;
-    }
-    synthetic[0] = '/';
-    if (path_rem > 0) {
-      memcpy(synthetic + 1, path_start, path_rem);
-    }
-    if (http_split_target(synthetic,
-                          path_rem + 1,
+  if (target_start[0] == '/') {
+    if (http_split_target(target_start,
+                          target_len,
                           req->path,
                           sizeof(req->path),
                           req->query,
                           sizeof(req->query)) != 0) {
       return 400;
     }
-  } else if (http_split_target(path_start,
-                               path_rem,
-                               req->path,
-                               sizeof(req->path),
-                               req->query,
-                               sizeof(req->query)) != 0) {
-    return 400;
+  } else {
+    if (http_parse_url(target_start,
+                       target_len,
+                       abs_norm_host,
+                       sizeof(abs_norm_host),
+                       req->path,
+                       sizeof(req->path),
+                       req->query,
+                       sizeof(req->query)) != 0) {
+      return 400;
+    }
+    has_abs_host = true;
   }
 
   /* Scan headers for Host, Authorization, and caching/range headers */
@@ -1476,6 +1486,48 @@ bool http_append_encoded(char *out, size_t out_size, size_t *pos, unsigned char 
   return true;
 }
 
+bool http_append_encoded_query(char *out, size_t out_size, size_t *pos, const char *query) {
+  if (query == NULL || query[0] == '\0') {
+    return true;
+  }
+  if (!http_append_encoded(out, out_size, pos, '?', true)) {
+    return false;
+  }
+  for (const unsigned char *q = (const unsigned char *)query; *q != '\0'; q++) {
+    bool keep = http_is_path_safe(*q) || *q == '%' || *q == '?';
+    if (!http_append_encoded(out, out_size, pos, *q, keep)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool http_parse_redirect_status(const char *tok, bool allow_gone, int *out_status) {
+  if (tok == NULL || out_status == NULL) {
+    return false;
+  }
+  static const struct {
+    const char *str;
+    int code;
+  } table[] = {
+      {"301", 301},
+      {"302", 302},
+      {"307", 307},
+      {"308", 308},
+      {"410", 410},
+  };
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    if (table[i].code == 410 && !allow_gone) {
+      continue;
+    }
+    if (strcmp(tok, table[i].str) == 0) {
+      *out_status = table[i].code;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool http_is_valid_http_url(const char *url) {
   if (url == NULL) {
     return false;
@@ -1526,18 +1578,7 @@ static bool append_encoded_path_and_query(const char *path,
   }
 
   /* Query is still raw/percent-encoded: keep '%' and '?', escape anything else unsafe */
-  if (query != NULL && query[0] != '\0') {
-    if (!http_append_encoded(out, out_size, pos, '?', true)) {
-      return false;
-    }
-    for (const unsigned char *q = (const unsigned char *)query; *q != '\0'; q++) {
-      bool keep = http_is_path_safe(*q) || *q == '%' || *q == '?';
-      if (!http_append_encoded(out, out_size, pos, *q, keep)) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return http_append_encoded_query(out, out_size, pos, query);
 }
 
 int http_build_location(const char *path, const char *query, char *out, size_t out_size) {

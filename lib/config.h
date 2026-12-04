@@ -153,6 +153,9 @@ bool config_validate_bind_addr(const char *val);
  */
 bool config_validate_server_id(const char *val);
 
+/* Validates a privilege-drop username (non-empty printable ASCII without whitespace). */
+bool config_validate_user(const char *val);
+
 /* Parses an access log mode token ("anon", "errors", "none", or "full"). */
 bool config_parse_log_mode(const char *val, log_mode_t *out_mode);
 
