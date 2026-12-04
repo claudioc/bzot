@@ -253,10 +253,11 @@ Security notes:
 - Each connection has a hard deadline: 10 s for the TLS handshake plus request headers, and 300 s for the response, so slow ("slowloris") clients cannot tie up all workers.
 - Serves `<docroot>/404.html` on missing files (`404`) and `<docroot>/410.html` on `410 Gone` rules when present, otherwise plain-text responses.
 - Sets `Date`, `Server`, `Content-Type`, `Content-Length`, `Last-Modified`, weak `ETag` (`W/"<ino>-<size>-<mtime>[-br|-gz]"`), and `Cache-Control`, returning `304 Not Modified` on `If-None-Match` (taking precedence over `If-Modified-Since` per RFC 9110) or `If-Modified-Since`.
-- Advertises `Accept-Ranges: bytes` on uncompressed responses and supports single-range `GET` requests (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`, returning `206 Partial Content` or `416 Range Not Satisfiable`), plus `If-Range` HTTP-date validation (`304`/weak `ETag` triggers a full `200 OK`). Multi-range and `HEAD` requests with `Range` fall back to `200 OK`. Common media extensions (`.mp4`, `.webm`, `.mp3`, `.ogg`, `.m4a`, `.wav`, `.avif`) are mapped cleanly.
+- Advertises `Accept-Ranges: bytes` on uncompressed responses and supports single-range `GET` requests (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`, returning `206 Partial Content` or `416 Range Not Satisfiable`), plus `If-Range` HTTP-date validation (`304`/weak `ETag` triggers a full `200 OK`). Multi-range and `HEAD` requests with `Range` fall back to `200 OK`. Built-in MIME types cover `.html`/`.htm`, `.css`, `.js`/`.mjs`, `.json`, `.xml`/`.rss`/`.atom`, `.txt`, `.svg`, `.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`, `.ico`, `.avif`, `.woff2`/`.woff`, `.pdf`, `.mp4`, `.webm`, `.mp3`, `.ogg`, `.m4a`, `.wav` (falling back to `application/octet-stream`).
 - Automatically serves pre-compressed `<file>.br` or `<file>.gz` companions (preferring `br` over `gzip` when `Accept-Encoding` permits, respecting `q=0` exclusions) while keeping the original `Content-Type`, setting `Content-Encoding` + `Vary: Accept-Encoding`, and assigning distinct weak `ETag` suffixes (`-br`/`-gz`). Pre-compressed serving skips symlinks (`O_NOFOLLOW`), skips stale `.br`/`.gz` files whose `mtime` is older than the uncompressed source file, is bypassed when `Range:` is present (so byte offsets always address the uncompressed file), and can be disabled with `-Z`.
 - Requires a single valid `Host` header on HTTP/1.1 requests and accepts both origin-form (`/path`) and absolute-form (`http(s)://host/path`) request targets.
 - Streams files in 16 KiB chunks over plain TCP or TLS.
+- Hardened at compile and runtime: built with `_FORTIFY_SOURCE=2`, `-fstack-protector-strong`, and PIE + Full RELRO (on Linux); enforces TLS 1.2+ with renegotiation disabled and server cipher preference; binds with `SO_REUSEADDR` (without `SO_REUSEPORT`, preventing port hijacking) and backs off on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`; and verifies irreversible privilege drop (`initgroups`/`setgid`/`setuid` + `setuid(0)` check).
 
 ## Full-Text Search Engine
 
@@ -540,7 +541,7 @@ For simpler single-site setups, you can replace `-f /etc/bzot/bzot.conf` in `Exe
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets `bzot` bind port `443` while running as `www-data` (make sure `/etc/bzot/origin.key` is readable by `www-data`, or start as `root` with `-u www-data` so `bzot` loads the root-owned key and drops privileges itself).
 
-On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners.
+On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TCP port `443` to [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) so `bzot` is not exposed directly to internet scanners. For defense in depth, enable **Cloudflare Authenticated Origin Pulls** and pass Cloudflare's Origin Pull CA with `-a /etc/bzot/cf-origin-pull-ca.pem` (or `tls_client_ca` in `bzot.conf`) so only Cloudflare's edge can complete a TLS handshake even if firewall rules drift.
 
 ## Limitations and Design Tradeoffs
 
@@ -567,7 +568,7 @@ On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TC
   - Resource caps: `4096` documents (`65536` discovered files), `2 MiB` per `.html` file, `64 MiB` extracted text, depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`.
 - **Redirects (`-r`)**:
   - Static `301`/`302`/`307`/`308` redirects and `410 Gone` only: no `200` internal rewrites, regular expressions, named `:param` placeholders (strict trailing `/*` and single `:splat` only), or host/header conditions.
-  - Evaluated linearly in file order (first match wins), capped at `4096` rules, `1 MiB` file size, `4096`-byte lines, and `8192`-byte expanded `Location`; `-r` must point to a regular file (`O_NOFOLLOW`, symlinks rejected).
+  - Matched with first-match-wins precedence (`O(1)` hash lookup for exact rules plus ordered prefix scan for `/*` splat rules), capped at `4096` rules, `1 MiB` file size, `4096`-byte lines, and `8192`-byte expanded `Location`; `-r` must point to a regular file (`O_NOFOLLOW`, symlinks rejected).
 - **Operations & portability**:
   - Foreground logging to `stdout`/`stderr` only (no built-in log rotation, JSON access logs, or `X-Forwarded-For` parsing; rely on `systemd`/`journald`).
   - Targets POSIX / Unix-like operating systems (Linux and macOS).
