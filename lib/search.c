@@ -546,6 +546,7 @@ static bool meta_is_robots_noindex(const char *attrs, size_t len) {
       break;
     }
 
+    size_t iter_start = i;
     size_t kstart = i;
     while (i < len && !is_ascii_space((unsigned char)attrs[i]) && attrs[i] != '=' &&
            attrs[i] != '>') {
@@ -594,6 +595,11 @@ static bool meta_is_robots_noindex(const char *attrs, size_t len) {
       size_t copy = (vlen < sizeof(content_val) - 1) ? vlen : sizeof(content_val) - 1;
       memcpy(content_val, val, copy);
       content_val[copy] = '\0';
+    }
+
+    /* Guarantee forward progress on stray '>' or other unparsed delimiter bytes. */
+    if (i == iter_start) {
+      i++;
     }
   }
 

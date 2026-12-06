@@ -125,7 +125,7 @@ make clean
 | `-b <addr>` | `bind` | `[server]` | IPv4 or IPv6 address to bind to (default: `127.0.0.1`; use `::` for dual-stack IPv6 + IPv4) |
 | `-p <port>` | `port` | `[server]` | Port to listen on (default: `8081`) |
 | `-u <user>` | `user` | `[server]` | Drop root privileges to this user after binding socket and loading TLS keys (required when `root`) |
-| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.1.0`) |
+| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.1.1`) |
 | `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 and `/48` IPv6 mask), `errors`, `none`, or `full` |
 | `-c <cert.pem>` | `tls_cert` | `[server]` / `[site]` | TLS certificate chain in PEM format (enables HTTPS) |
 | `-k <key.pem>` | `tls_key` | `[server]` / `[site]` | TLS private key in PEM format (required with `-c` / `tls_cert`) |
@@ -488,6 +488,13 @@ To run the C unit tests under AddressSanitizer and UndefinedBehaviorSanitizer (c
 
 ```sh
 make asan
+```
+
+To fuzz the HTTP request, `_redirects`, `bzot.conf`, and HTML search parsers with `libFuzzer` under ASan/UBSan (`tests/fuzz.c`; requires LLVM `clang`, auto-detected via Homebrew `llvm` on macOS):
+
+```sh
+# Defaults to 30s; customize with FUZZ_ARGS="..." or override FUZZ_CC=...
+make fuzz
 ```
 
 To run the HTTP performance benchmarks ([`tests/bench.py`](tests/bench.py)), which auto-detect `oha`, `wrk`, or `ab` (or fall back to a built-in threaded Python client) against a deterministic 200-page blog corpus with static files, redirects, `410 Gone`, and `/search` queries:

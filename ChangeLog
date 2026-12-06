@@ -2,6 +2,16 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 1.1.1 - 2026-12-06
+
+### Bug Fixes & Hardening
+- **Fix infinite loop in `<meta>` HTML attribute parsing (`lib/search.c`)**: Caught by `libFuzzer`; `meta_is_robots_noindex()` now guarantees forward progress on stray `>` delimiter bytes inside `<meta ...>` attributes instead of looping forever at 100% CPU.
+- **Defense-in-depth CRLF guard on redirects (`lib/http.c`)**: `http_send_redirect()` now refuses empty `Location` values or any control character (`< 0x20` or `0x7F`, including `\r`/`\n`) and returns `500 Internal Server Error` without emitting `Location:`.
+
+### Testing
+- **libFuzzer harness (`tests/fuzz.c`, `Makefile`, `README.md`)**: Added `make fuzz` (auto-detecting Homebrew LLVM on macOS) running `libFuzzer` under ASan/UBSan across `http_parse_request()`, redirect builders (asserting zero CR/LF in `Location:`), `redirects_parse()`/`redirects_match()`, `config_parse()`, and `search_extract_html()`.
+- **Header-injection & parser tests (`tests/test_unit.c`, `tests/test_server.py`)**: Added unit and integration tests for `%0d%0a`/`%1b` path injection, bare LF header smuggling, extra request-line spaces, CLI `-R` realm CRLF rejection, `http_send_redirect()` CRLF refusal, and the `<meta>` `>` regression.
+
 ## 1.1.0 - 2026-12-04
 
 ### Features

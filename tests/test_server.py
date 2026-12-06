@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.1.0")
+        self.assertEqual(headers["server"], "bzot/1.1.1")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -389,6 +389,45 @@ class BzotIntegrationTest(unittest.TestCase):
                 self.assertEqual(st_bad, "HTTP/1.1 400 Bad Request")
                 self.assertLess(time.monotonic() - t0, 2.0)
 
+    # Testing CRLF header injection, bare LF smuggling, extra spaces, ANSI log escapes, and -R realm injection.
+    def test_header_injection_and_parser_hardening(self) -> None:
+        for bad_req in [
+            b"GET /posts%0d%0aSet-Cookie:%20x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /index.html%0aX-Injected:%201 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /ansi%1b[31m HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\nX-Smuggled: 1\r\n\r\n",
+            b"GET /  HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: evil.com\x7f\r\n\r\n",
+        ]:
+            with self.subTest(bad_req=bad_req):
+                st, hdrs, _ = parse_response(self.send_raw(bad_req))
+                self.assertEqual(st, "HTTP/1.1 400 Bad Request")
+                self.assertNotIn("set-cookie", hdrs)
+                self.assertNotIn("x-injected", hdrs)
+
+        # Directory redirect with percent-encoded CRLF in query preserves %0d%0a safely without splitting headers
+        st, hdrs, _ = parse_response(
+            self.send_raw(b"GET /posts?a=1%0d%0aSet-Cookie:%20x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        )
+        self.assertEqual(st, "HTTP/1.1 301 Moved Permanently")
+        self.assertEqual(hdrs.get("location"), "/posts/?a=1%0d%0aSet-Cookie:%20x=1")
+        self.assertNotIn("set-cookie", hdrs)
+
+        # CLI -R rejects CRLF header injection attempts in WWW-Authenticate realm
+        with tempfile.TemporaryDirectory() as tmp:
+            htpath = os.path.join(tmp, "htpasswd")
+            with open(htpath, "w", encoding="utf-8") as f:
+                f.write("alice:$2y$04$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234\n")
+            res = subprocess.run(
+                [BZOT_BIN, "-p", str(find_free_port()), "-d", self.docroot,
+                 "-A", htpath, "-R", "Bad\r\nSet-Cookie: x=1"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("realm", res.stderr.lower())
+
     # Testing whether -a without TLS flags fails fast.
     def test_client_ca_without_tls_fails(self) -> None:
         res = subprocess.run(
@@ -460,7 +499,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 1.1.0 (+tls)" if bzot_has_tls() else "bzot 1.1.0"
+        expected = "bzot 1.1.1 (+tls)" if bzot_has_tls() else "bzot 1.1.1"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -641,7 +680,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.1.0")
+        self.assertEqual(headers["server"], "bzot/1.1.1")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -931,7 +970,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/1.1.0")
+                self.assertEqual(headers.get("server"), "bzot/1.1.1")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")

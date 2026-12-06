@@ -1,6 +1,10 @@
 bzot
 tests/test_unit
+tests/fuzz
 tests/__pycache__/
+crash-*
+timeout-*
+leak-*
 
 # Prerequisites
 *.d

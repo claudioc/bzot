@@ -1659,6 +1659,18 @@ void http_send_redirect(net_conn_t *conn,
                         const char *location,
                         const char *server_header,
                         bool is_private) {
+  /* Defense-in-depth: never emit a Location header containing CR, LF, or CTLs. */
+  if (location == NULL || location[0] == '\0') {
+    http_send_error(conn, 500, NULL, false, server_header, is_private);
+    return;
+  }
+  for (const unsigned char *p = (const unsigned char *)location; *p != '\0'; p++) {
+    if (*p < 0x20 || *p == 0x7F) {
+      http_send_error(conn, 500, NULL, false, server_header, is_private);
+      return;
+    }
+  }
+
   const char *cache_ctl;
   if (is_private) {
     cache_ctl = "private, no-store";

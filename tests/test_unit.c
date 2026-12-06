@@ -218,6 +218,12 @@ static void test_parse_request(void) {
   assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\nNoColonLine\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\n Obs-Fold: x\r\n\r\n", &req) == 400);
   assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\r\nX-Ctl: a\x07" "b\r\n\r\n", &req) == 400);
+  /* Bare LF inside header value, LF-only framing, extra request-line spaces, and CRLF/ESC in path */
+  assert(http_parse_request("GET / HTTP/1.1\r\nHost: example.com\nX-Smuggled: 1\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET / HTTP/1.1\nHost: example.com\n\n", &req) == 400);
+  assert(http_parse_request("GET /  HTTP/1.1\r\nHost: example.com\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /a%0d%0aSet-Cookie:%20x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n", &req) == 400);
+  assert(http_parse_request("GET /ansi%1b[31m HTTP/1.1\r\nHost: example.com\r\n\r\n", &req) == 400);
 
   /* Duplicate Range headers reset req.range so serving falls back to 200 OK */
   assert(http_parse_request("GET /app.js HTTP/1.1\r\n"
@@ -849,6 +855,13 @@ static void test_search_extract_broken_html(void) {
   assert(doc.noindex == true);
   assert(strcmp(doc.title, "Short Title") == 0);
   assert(strcmp(doc.body, "Kept body") == 0);
+  search_html_doc_free(&doc);
+
+  /* 2b. Stray '>' inside <meta> attributes must never infinite-loop meta_is_robots_noindex */
+  const char *meta_with_gt =
+      "<meta x=\"a>b\" >\" name=\"robots\" content=\"noindex\"><p>After meta</p>";
+  assert(search_extract_html(meta_with_gt, strlen(meta_with_gt), &doc) == 0);
+  assert(strstr(doc.body, "After meta") != NULL);
   search_html_doc_free(&doc);
 
   /* 3. Missing </title>, </head>, and <body> before <h1> */
@@ -1611,6 +1624,23 @@ static void test_http_send_redirect_and_gone(void) {
     assert(strstr(raw, "Location: /target?ok=1\r\n") != NULL);
     assert(strstr(raw, redir_cases[i].expected_cc) != NULL);
     assert(strstr(raw, "Content-Length: 0\r\n") != NULL);
+  }
+
+  /* Defense-in-depth: http_send_redirect refuses Location containing CR/LF */
+  {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    net_conn_t conn = {.fd = sv[0], .tls = NULL};
+    http_send_redirect(&conn, 301, "/ok\r\nSet-Cookie: evil=1", "bzot/test", false);
+    close(sv[0]);
+
+    char raw[4096];
+    read_sock_all(sv[1], raw, sizeof(raw));
+    close(sv[1]);
+
+    assert(strncmp(raw, "HTTP/1.1 500 Internal Server Error\r\n", 36) == 0);
+    assert(strstr(raw, "Location:") == NULL);
+    assert(strstr(raw, "Set-Cookie:") == NULL);
   }
 
   /* 410 Gone plain-text GET, HEAD, and private Cache-Control */
