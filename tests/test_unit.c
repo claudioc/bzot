@@ -903,10 +903,120 @@ static void test_search_extract_broken_html(void) {
   assert(strcmp(doc.body, "Before") == 0);
   search_html_doc_free(&doc);
 
-  /* 7. Unclosed <nav> recovers when <main> opens */
+  /* 7. Unclosed <nav>, <aside>, and outer <header> recover when <main> or <article> opens */
   const char *unclosed_nav = "<nav><a href=\"/\">BrokenNav<main><p>MainContent</p></main>";
   assert(search_extract_html(unclosed_nav, strlen(unclosed_nav), &doc) == 0);
   assert(strcmp(doc.body, "MainContent") == 0);
+  search_html_doc_free(&doc);
+
+  const char *unclosed_chrome =
+      "<header>BrokenBanner<aside>BrokenAside<main><p>RecoveredMain</p></main>";
+  assert(search_extract_html(unclosed_chrome, strlen(unclosed_chrome), &doc) == 0);
+  assert(strcmp(doc.body, "RecoveredMain") == 0);
+  search_html_doc_free(&doc);
+
+  const char *unclosed_header_article =
+      "<header>BrokenBanner<article><p>ArticleBody</p></article>";
+  assert(search_extract_html(unclosed_header_article, strlen(unclosed_header_article), &doc) == 0);
+  assert(strcmp(doc.body, "ArticleBody") == 0);
+  search_html_doc_free(&doc);
+
+  /* 8. Trailing text after </body> on a <main>-scoped page must stay excluded */
+  const char *trailing_after_body =
+      "<html><body><main><p>Inside</p></main></body>TrailingNoise</html>";
+  assert(search_extract_html(trailing_after_body, strlen(trailing_after_body), &doc) == 0);
+  assert(strcmp(doc.body, "Inside") == 0);
+  search_html_doc_free(&doc);
+}
+
+/* Testing <main> scoping, <aside>/outer-<header> fallback, and data-nosnippet subtree exclusion. */
+static void test_search_extract_scoping_and_nosnippet(void) {
+  search_html_doc_t doc;
+
+  /* 1. <main> scoping drops skip-links, site banner, cookie banner, and footer */
+  const char *blog_html =
+      "<!DOCTYPE html><html><head><title>Post Title | Blog</title></head><body>"
+      "<a class=\"skip-link\" href=\"#main\">Skip to main content</a>"
+      "<header><h1>Claudio Site</h1><p>Tech trips arts rants</p></header>"
+      "<main id=\"main\">"
+      "<article><header><h1>Real Post Title</h1></header>"
+      "<h2>Subhead</h2><p>Actual post body.</p></article>"
+      "</main>"
+      "<div class=\"cookie\">CookieBannerWord</div>"
+      "<footer>FooterWord</footer>"
+      "</body></html>";
+  assert(search_extract_html(blog_html, strlen(blog_html), &doc) == 0);
+  assert(strcmp(doc.title, "Post Title | Blog") == 0);
+  assert(strcmp(doc.h1, "Real Post Title") == 0);
+  assert(strcmp(doc.h2, "Subhead") == 0);
+  assert(strcmp(doc.body, "Real Post Title Subhead Actual post body.") == 0);
+  assert(strstr(doc.body, "Skip") == NULL);
+  assert(strstr(doc.body, "Claudio") == NULL);
+  assert(strstr(doc.body, "rants") == NULL);
+  assert(strstr(doc.body, "CookieBannerWord") == NULL);
+  assert(strstr(doc.body, "FooterWord") == NULL);
+  search_html_doc_free(&doc);
+
+  /* 2. Fallback without <main> skips <aside> and outer <header>, keeps <article>/<section> headers */
+  const char *no_main_html =
+      "<html><body>"
+      "<header><h1>BannerBrand</h1><p>TaglineNoise</p></header>"
+      "<aside><article><h2>SidebarCard</h2><p>AsideNoise</p></article></aside>"
+      "<article><header><h1>ArticleTitle</h1></header><p>ArticleBody</p></article>"
+      "<section><header><h2>SectionHeader</h2></header><p>SectionBody</p></section>"
+      "</body></html>";
+  assert(search_extract_html(no_main_html, strlen(no_main_html), &doc) == 0);
+  assert(strcmp(doc.h1, "ArticleTitle") == 0);
+  assert(strcmp(doc.h2, "SectionHeader") == 0);
+  assert(strcmp(doc.body, "ArticleTitle ArticleBody SectionHeader SectionBody") == 0);
+  assert(strstr(doc.body, "BannerBrand") == NULL);
+  assert(strstr(doc.body, "TaglineNoise") == NULL);
+  assert(strstr(doc.body, "SidebarCard") == NULL);
+  assert(strstr(doc.body, "AsideNoise") == NULL);
+  search_html_doc_free(&doc);
+
+  /* 3. data-nosnippet variants: boolean, valued, uppercase, trailing slash, inline heading, nested */
+  const char *nosnippet_html =
+      "<main>"
+      "<div data-nosnippet>HiddenBool</div>"
+      "<div data-nosnippet=\"true\">HiddenVal</div>"
+      "<SPAN DATA-NOSNIPPET>HiddenUpper</SPAN>"
+      "<div data-nosnippet/>SkippedSlash</div><p>AfterSlash</p>"
+      "<h1>Clean <span data-nosnippet>(DraftBadge)</span> Heading</h1>"
+      "<div data-nosnippet><div class=\"inner\"><span>Nested1</span></div><p>Nested2</p></div>"
+      "<section data-nosnippet><h2>Related</h2><article><p>OtherPost</p></article></section>"
+      "<p>VisibleAfter</p>"
+      "</main>";
+  assert(search_extract_html(nosnippet_html, strlen(nosnippet_html), &doc) == 0);
+  assert(strcmp(doc.h1, "Clean Heading") == 0);
+  assert(strcmp(doc.h2, "") == 0);
+  assert(strcmp(doc.body, "AfterSlash Clean Heading VisibleAfter") == 0);
+  search_html_doc_free(&doc);
+
+  /* 4. Implicit HTML5 <p> / <li> closures and void elements with data-nosnippet */
+  const char *implicit_and_void =
+      "<p data-nosnippet>HiddenPara<p>ShownPara"
+      "<ul><li data-nosnippet>HiddenItem<li>ShownItem</ul>"
+      "<p>Before<br data-nosnippet><img src=\"a.png\" data-nosnippet><hr data-nosnippet>After</p>";
+  assert(search_extract_html(implicit_and_void, strlen(implicit_and_void), &doc) == 0);
+  assert(strcmp(doc.body, "ShownPara ShownItem Before After") == 0);
+  search_html_doc_free(&doc);
+
+  /* 5. Deep nesting (>64 levels) inside data-nosnippet recovers cleanly on close */
+  char deep_html[4096];
+  size_t pos = 0;
+  pos += (size_t)snprintf(deep_html + pos, sizeof(deep_html) - pos, "<div data-nosnippet>");
+  for (int i = 0; i < 70; i++) {
+    pos += (size_t)snprintf(deep_html + pos, sizeof(deep_html) - pos, "<div>");
+  }
+  pos += (size_t)snprintf(deep_html + pos, sizeof(deep_html) - pos, "DeepHidden");
+  for (int i = 0; i < 70; i++) {
+    pos += (size_t)snprintf(deep_html + pos, sizeof(deep_html) - pos, "</div>");
+  }
+  pos += (size_t)snprintf(
+      deep_html + pos, sizeof(deep_html) - pos, "</div><p>RecoveredAfterDeep</p>");
+  assert(search_extract_html(deep_html, pos, &doc) == 0);
+  assert(strcmp(doc.body, "RecoveredAfterDeep") == 0);
   search_html_doc_free(&doc);
 }
 
@@ -1799,6 +1909,7 @@ static void test_config_parse_and_load(void) {
       "auth_realm = \"My #1 Private Blog\" # keep # inside quotes\r\n"
       "user = www-data\r\n"
       "search = true\r\n"
+      "search_path = /api/search\r\n"
       "redirects = rules/_redirects\r\n"
       "precompressed = false\r\n"
       "log = errors\r\n";
@@ -1823,6 +1934,8 @@ static void test_config_parse_and_load(void) {
   assert(strcmp(cfg.auth_realm, "My #1 Private Blog") == 0);
   assert(strcmp(cfg.user, "www-data") == 0);
   assert(cfg.enable_search == true);
+  assert(cfg.search_path_set == true);
+  assert(strcmp(cfg.search_path, "/api/search") == 0);
   assert(strcmp(cfg.redirects_file, "/etc/bzot/rules/_redirects") == 0);
   assert(cfg.enable_precompressed == false);
   assert(cfg.log_mode == LOG_MODE_ERRORS);
@@ -1860,6 +1973,8 @@ static void test_config_parse_and_load(void) {
   assert(cfg.send_server_header == true);
   assert(strcmp(cfg.server_identity, "bzot/custom") == 0);
   assert(cfg.log_mode == LOG_MODE_NONE);
+  assert(cfg.search_path_set == false);
+  assert(strcmp(cfg.search_path, "/search") == 0);
   config_free(fdoc);
 
   int saved_err = dup(STDERR_FILENO);
@@ -1904,6 +2019,10 @@ static void test_config_parse_rejects_invalid(void) {
       "[server]\nbind = [::1]\n",
       "[server]\nbind = fe80::1%lo0\n",
       "[server]\nsearch = yes\n",
+      "[server]\nsearch = true\nsearch_path = /\n",
+      "[server]\nsearch = true\nsearch_path = api/search\n",
+      "[server]\nsearch = true\nsearch_path = /api/search/\n",
+      "[server]\nsearch = true\nsearch_path = /../search\n",
       "[server]\nprecompressed = 1\n",
       "[server]\nlog = verbose\n",
       "[server]\nuser = bad user\n",
@@ -2029,6 +2148,30 @@ static void test_dry_helpers(void) {
   assert(!config_validate_user("bad user"));
   assert(!config_validate_user(NULL));
 
+  assert(config_validate_search_path("/search"));
+  assert(config_validate_search_path("/_search"));
+  assert(config_validate_search_path("/api/v1/search.json"));
+  assert(config_validate_search_path("/~blog/search-1"));
+  assert(!config_validate_search_path(NULL));
+  assert(!config_validate_search_path(""));
+  assert(!config_validate_search_path("/"));
+  assert(!config_validate_search_path("search"));
+  assert(!config_validate_search_path("/search/"));
+  assert(!config_validate_search_path("//search"));
+  assert(!config_validate_search_path("/api//search"));
+  assert(!config_validate_search_path("/."));
+  assert(!config_validate_search_path("/.."));
+  assert(!config_validate_search_path("/api/../search"));
+  assert(!config_validate_search_path("/search?q=1"));
+  assert(!config_validate_search_path("/search#f"));
+  assert(!config_validate_search_path("/my search"));
+  assert(!config_validate_search_path("/%20"));
+  char long_sp[CONFIG_MAX_SEARCH_PATH_LEN + 3];
+  long_sp[0] = '/';
+  memset(long_sp + 1, 's', CONFIG_MAX_SEARCH_PATH_LEN);
+  long_sp[CONFIG_MAX_SEARCH_PATH_LEN + 1] = '\0';
+  assert(!config_validate_search_path(long_sp));
+
   char tmp_template[] = "/tmp/bzot_fs_XXXXXX";
   char *tmpdir = mkdtemp(tmp_template);
   assert(tmpdir != NULL);
@@ -2123,6 +2266,7 @@ static void test_vhosts_config_and_http(void) {
       "[site claudio.cica.li]\n"
       "docroot = sites/claudio\n"
       "search = true\n"
+      "search_path = /api/search\n"
       "redirects = rules/_redirects\n"
       "auth_file = secrets/htpasswd\n"
       "auth_realm = \"Blog Admin\"\n"
@@ -2149,6 +2293,8 @@ static void test_vhosts_config_and_http(void) {
   assert(strcmp(s1->hosts[0], "claudio.cica.li") == 0);
   assert(strcmp(s1->docroot, "/etc/bzot/sites/claudio") == 0);
   assert(s1->enable_search == true);
+  assert(s1->search_path_set == true);
+  assert(strcmp(s1->search_path, "/api/search") == 0);
   assert(strcmp(s1->redirects_file, "/etc/bzot/rules/_redirects") == 0);
   assert(strcmp(s1->auth_file, "/etc/bzot/secrets/htpasswd") == 0);
   assert(strcmp(s1->auth_realm, "Blog Admin") == 0);
@@ -2172,6 +2318,7 @@ static void test_vhosts_config_and_http(void) {
       /* site-scoped keys forbidden in [server] when [site] is defined */
       "[server]\ndocroot = .\n[site a.test]\ndocroot = a\n",
       "[server]\nsearch = true\n[site a.test]\ndocroot = a\n",
+      "[server]\nsearch_path = /api/search\n[site a.test]\ndocroot = a\n",
       "[server]\nredirects = r\n[site a.test]\ndocroot = a\n",
       "[server]\nauth_file = h\n[site a.test]\ndocroot = a\n",
       "[server]\nauth_realm = \"R\"\n[site a.test]\ndocroot = a\n",
@@ -2182,6 +2329,7 @@ static void test_vhosts_config_and_http(void) {
       "[server]\n[site a.test]\ndocroot = a\nredirect = https://b.test\n",
       /* redirect site with docroot/search/auth/precompressed */
       "[server]\n[site a.test]\nredirect = https://b.test\nsearch = true\n",
+      "[server]\n[site a.test]\nredirect = https://b.test\nsearch_path = /api/search\n",
       "[server]\n[site a.test]\nredirect = https://b.test\nprecompressed = true\n",
       /* static site with redirect_status */
       "[server]\n[site a.test]\ndocroot = a\nredirect_status = 302\n",
@@ -2193,6 +2341,8 @@ static void test_vhosts_config_and_http(void) {
       "[server]\nredirect = https://b.test\n",
       /* auth_realm without auth_file inside [site] */
       "[server]\n[site a.test]\ndocroot = a\nauth_realm = \"X\"\n",
+      /* search_path without search = true inside [site] */
+      "[server]\n[site a.test]\ndocroot = a\nsearch_path = /api/search\n",
       /* incomplete per-site TLS pair */
       "[server]\n[site a.test]\ndocroot = a\ntls_cert = c.pem\n",
   };
@@ -2314,6 +2464,7 @@ int main(void) {
   test_search_normalize();
   test_search_extract_html();
   test_search_extract_broken_html();
+  test_search_extract_scoping_and_nosnippet();
   test_search_index_and_query();
   test_search_hardening();
   test_redirects_parse_and_match();

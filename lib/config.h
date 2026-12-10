@@ -50,10 +50,15 @@ typedef struct {
   const char *auth_realm;
   const char *user;
   bool enable_search;
+  const char *search_path;
+  bool search_path_set;
   const char *redirects_file;
   bool enable_precompressed;
   log_mode_t log_mode;
 } bzot_config_t;
+
+#define CONFIG_DEFAULT_SEARCH_PATH "/search"
+#define CONFIG_MAX_SEARCH_PATH_LEN 128
 
 static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .port = 8081,
@@ -68,6 +73,8 @@ static const bzot_config_t BZOT_DEFAULT_CONFIG = {
     .auth_realm = "Restricted",
     .user = NULL,
     .enable_search = false,
+    .search_path = CONFIG_DEFAULT_SEARCH_PATH,
+    .search_path_set = false,
     .redirects_file = NULL,
     .enable_precompressed = true,
     .log_mode = LOG_MODE_ANON,
@@ -87,6 +94,8 @@ typedef struct {
   const char *redirect_url;
   int redirect_status;
   bool enable_search;
+  const char *search_path;
+  bool search_path_set;
   const char *redirects_file;
   const char *auth_file;
   const char *auth_realm;
@@ -155,6 +164,13 @@ bool config_validate_server_id(const char *val);
 
 /* Validates a privilege-drop username (non-empty printable ASCII without whitespace). */
 bool config_validate_user(const char *val);
+
+/*
+ * Validates a search endpoint URL path: must start with '/', be 2..CONFIG_MAX_SEARCH_PATH_LEN
+ * bytes long, not end with '/', contain no empty '//', '.', or '..' segments, and use only
+ * RFC 3986 unreserved path characters ([A-Za-z0-9._~-]).
+ */
+bool config_validate_search_path(const char *val);
 
 /* Parses an access log mode token ("anon", "errors", "none", or "full"). */
 bool config_parse_log_mode(const char *val, log_mode_t *out_mode);

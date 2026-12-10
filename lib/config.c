@@ -51,6 +51,7 @@ typedef enum {
   CONFIG_KEY_AUTH_REALM,
   CONFIG_KEY_USER,
   CONFIG_KEY_SEARCH,
+  CONFIG_KEY_SEARCH_PATH,
   CONFIG_KEY_REDIRECTS,
   CONFIG_KEY_PRECOMPRESSED,
   CONFIG_KEY_LOG,
@@ -81,6 +82,7 @@ static const config_key_spec_t CONFIG_KEY_SPECS[] = {
     {"auth_realm", CONFIG_KEY_AUTH_REALM, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
     {"user", CONFIG_KEY_USER, KEY_SCOPE_SERVER},
     {"search", CONFIG_KEY_SEARCH, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
+    {"search_path", CONFIG_KEY_SEARCH_PATH, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
     {"redirects", CONFIG_KEY_REDIRECTS, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
     {"precompressed", CONFIG_KEY_PRECOMPRESSED, KEY_SCOPE_SERVER | KEY_SCOPE_SITE | KEY_SCOPE_SITE_ONLY_WHEN_VHOSTS},
     {"log", CONFIG_KEY_LOG, KEY_SCOPE_SERVER},
@@ -100,6 +102,7 @@ typedef struct {
   char *hosts[CONFIG_MAX_SITE_HOSTS];
   char *docroot;
   char *redirect_url;
+  char *search_path;
   char *redirects_file;
   char *auth_file;
   char *auth_realm;
@@ -193,6 +196,36 @@ bool config_validate_user(const char *val) {
     unsigned char c = (unsigned char)*p;
     if (c <= 0x20 || c >= 0x7F) {
       return false;
+    }
+  }
+  return true;
+}
+
+bool config_validate_search_path(const char *val) {
+  if (val == NULL || val[0] != '/') {
+    return false;
+  }
+  size_t len = strlen(val);
+  if (len < 2 || len > CONFIG_MAX_SEARCH_PATH_LEN || val[len - 1] == '/') {
+    return false;
+  }
+  size_t seg_start = 1;
+  for (size_t i = 1; i <= len; i++) {
+    char c = val[i];
+    if (c == '/' || c == '\0') {
+      size_t seg_len = i - seg_start;
+      if (seg_len == 0 ||
+          (seg_len == 1 && val[seg_start] == '.') ||
+          (seg_len == 2 && val[seg_start] == '.' && val[seg_start + 1] == '.')) {
+        return false;
+      }
+      seg_start = i + 1;
+    } else {
+      bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+      if (!ok) {
+        return false;
+      }
     }
   }
   return true;
@@ -342,6 +375,7 @@ static bool parse_value_slice(const char *raw,
 static void init_site_entry(site_entry_t *site) {
   memset(site, 0, sizeof(*site));
   site->view.enable_precompressed = true;
+  site->view.search_path = CONFIG_DEFAULT_SEARCH_PATH;
   site->view.auth_realm = "Restricted";
   site->view.redirect_status = 301;
 }
@@ -353,6 +387,7 @@ static void free_site_entry(site_entry_t *site) {
   }
   free(site->docroot);
   free(site->redirect_url);
+  free(site->search_path);
   free(site->redirects_file);
   free(site->auth_file);
   free(site->auth_realm);
@@ -476,6 +511,24 @@ static bool assign_site_key(site_entry_t *site,
         fprintf(stderr, "%s:%zu: search must be true or false (got '%s')\n", src_name, line_no, val);
         return false;
       }
+      return true;
+    case CONFIG_KEY_SEARCH_PATH:
+      if (!config_validate_search_path(val)) {
+        fprintf(stderr,
+                "%s:%zu: invalid search_path '%s' (must start with '/', no trailing '/', '..', or "
+                "special chars, max %d chars)\n",
+                src_name,
+                line_no,
+                val,
+                CONFIG_MAX_SEARCH_PATH_LEN);
+        return false;
+      }
+      site->search_path = strdup(val);
+      if (site->search_path == NULL) {
+        return false;
+      }
+      site->view.search_path = site->search_path;
+      site->view.search_path_set = true;
       return true;
     case CONFIG_KEY_REDIRECTS:
       return assign_resolved_path("redirects",
@@ -875,6 +928,7 @@ static bool validate_parsed_doc(const config_doc_t *doc, const char *label) {
     }
     if (has_redirect) {
       if ((site->seen_keys & (1u << CONFIG_KEY_SEARCH)) != 0 ||
+          (site->seen_keys & (1u << CONFIG_KEY_SEARCH_PATH)) != 0 ||
           (site->seen_keys & (1u << CONFIG_KEY_REDIRECTS)) != 0 ||
           (site->seen_keys & (1u << CONFIG_KEY_AUTH_FILE)) != 0 ||
           (site->seen_keys & (1u << CONFIG_KEY_AUTH_REALM)) != 0 ||
@@ -889,6 +943,13 @@ static bool validate_parsed_doc(const config_doc_t *doc, const char *label) {
       if ((site->seen_keys & (1u << CONFIG_KEY_REDIRECT_STATUS)) != 0) {
         fprintf(stderr,
                 "%s: [site %s] sets 'redirect_status' without 'redirect'\n",
+                label,
+                host);
+        return false;
+      }
+      if (site->view.search_path_set && !site->view.enable_search) {
+        fprintf(stderr,
+                "%s: [site %s] sets 'search_path' without 'search = true'\n",
                 label,
                 host);
         return false;
@@ -1029,6 +1090,10 @@ void config_apply(const config_doc_t *doc, bzot_config_t *cfg, bool *auth_realm_
   }
   if (s->seen_keys & (1u << CONFIG_KEY_SEARCH)) {
     cfg->enable_search = s->view.enable_search;
+  }
+  if (s->seen_keys & (1u << CONFIG_KEY_SEARCH_PATH)) {
+    cfg->search_path = s->search_path;
+    cfg->search_path_set = true;
   }
   if (s->seen_keys & (1u << CONFIG_KEY_REDIRECTS)) {
     cfg->redirects_file = s->redirects_file;

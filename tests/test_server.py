@@ -156,7 +156,7 @@ class BzotIntegrationTest(unittest.TestCase):
             self.send_raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.1.1")
+        self.assertEqual(headers["server"], "bzot/1.2.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["connection"], "close")
@@ -499,7 +499,7 @@ class BzotIntegrationTest(unittest.TestCase):
     def test_version_flag(self) -> None:
         res = subprocess.run([BZOT_BIN, "-v"], capture_output=True, text=True, timeout=2)
         self.assertEqual(res.returncode, 0)
-        expected = "bzot 1.1.1 (+tls)" if bzot_has_tls() else "bzot 1.1.1"
+        expected = "bzot 1.2.0 (+tls)" if bzot_has_tls() else "bzot 1.2.0"
         self.assertEqual(res.stdout.strip(), expected)
 
     # Testing whether invalid Basic Auth CLI combinations fail fast with clear errors.
@@ -680,7 +680,7 @@ class BzotTlsIntegrationTest(unittest.TestCase):
             self.send_tls(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         )
         self.assertEqual(status, "HTTP/1.1 200 OK")
-        self.assertEqual(headers["server"], "bzot/1.1.1")
+        self.assertEqual(headers["server"], "bzot/1.2.0")
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(body, b"<h1>Hello over HTTPS!</h1>\n")
 
@@ -970,7 +970,7 @@ class BzotAuthIntegrationTest(unittest.TestCase):
                     'Basic realm="Secret Area", charset="UTF-8"',
                 )
                 self.assertEqual(headers.get("cache-control"), "private, no-store")
-                self.assertEqual(headers.get("server"), "bzot/1.1.1")
+                self.assertEqual(headers.get("server"), "bzot/1.2.0")
                 self.assertEqual(headers.get("x-frame-options"), "DENY")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(headers.get("referrer-policy"), "strict-origin-when-cross-origin")
@@ -1105,9 +1105,15 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             ),
             "posts/c-server/index.html": (
                 "<html><head><title>C HTTP \"Server\" \\ Notes</title></head><body>"
+                "<a class=\"skip-link\" href=\"#main\">SkipMainChromeWord</a>"
+                "<header>SiteBannerChromeWord</header>"
                 "<nav><a href=\"/\">MenuNavWord</a></nav>"
+                "<main id=\"main\">"
+                "<aside>SidebarChromeWord</aside>"
                 "<h1>Intro</h1><h2>Details</h2>"
                 "<p>Writing a tiny server in C while drinking caff\u00e8 and studying cryptography.</p>"
+                "<div data-nosnippet>ShareWidgetChromeWord</div>"
+                "</main>"
                 "<footer>FooterChromeWord</footer>"
                 "</body></html>"
             ).encode("utf-8"),
@@ -1259,9 +1265,23 @@ class BzotSearchIntegrationTest(unittest.TestCase):
         self.assertNotIn("MenuNavWord", acc["results"][0]["snippet"])
         self.assertNotIn("FooterChromeWord", acc["results"][0]["snippet"])
 
-        for chrome in [b"/search?q=MenuNavWord", b"/search?q=FooterChromeWord"]:
+        for chrome in [
+            b"/search?q=MenuNavWord",
+            b"/search?q=FooterChromeWord",
+            b"/search?q=SkipMainChromeWord",
+            b"/search?q=SiteBannerChromeWord",
+            b"/search?q=SidebarChromeWord",
+            b"/search?q=ShareWidgetChromeWord",
+        ]:
             _, _, res = self.get_json(chrome)
             self.assertEqual(res["total"], 0)
+
+        # Title-only match snippet must start from <main> content, not skip-links/banner chrome
+        _, _, title_only = self.get_json(b"/search?q=Notes")
+        c_server_hit = next(r for r in title_only["results"] if r["url"] == "/posts/c-server/")
+        self.assertTrue(c_server_hit["snippet"].startswith("Intro Details Writing"))
+        self.assertNotIn("SkipMainChromeWord", c_server_hit["snippet"])
+        self.assertNotIn("SiteBannerChromeWord", c_server_hit["snippet"])
 
     # Testing whether empty queries, limit clamping, and >200-byte queries behave safely.
     def test_search_empty_limit_and_clamping(self) -> None:
@@ -1513,6 +1533,105 @@ class BzotSearchIntegrationTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertIn("Search index reloaded:", out)
             self.assertIn("keeping previous index", err)
+
+    # Testing whether -e / search_path moves the JSON endpoint so /search/ can serve an HTML page.
+    def test_custom_search_endpoint_and_no_shadowing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_real = os.path.realpath(tmp)
+            root = os.path.join(tmp_real, "site")
+            os.makedirs(os.path.join(root, "search"))
+            os.makedirs(os.path.join(root, "posts"))
+
+            with open(os.path.join(root, "search", "index.html"), "wb") as f:
+                f.write(b"<h1>HTML Search Page</h1>\n")
+            with open(os.path.join(root, "posts", "hello.html"), "wb") as f:
+                f.write(
+                    b"<html><head><title>Hello</title></head>"
+                    b"<body><main><p>CustomEndpointToken</p></main></body></html>\n"
+                )
+
+            port = find_free_port()
+            proc = subprocess.Popen(
+                [BZOT_BIN, "-p", str(port), "-b", HOST, "-d", root, "-S", "-e", "/api/search"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    try:
+                        with socket.create_connection((HOST, port), timeout=0.2):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+
+                # /search redirects to /search/ and serves the static HTML search UI
+                st_dir, hdrs_dir, _ = parse_response(
+                    self.send_raw(b"GET /search HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_dir, "HTTP/1.1 301 Moved Permanently")
+                self.assertEqual(hdrs_dir.get("location"), "/search/")
+
+                st_ui, _, body_ui = parse_response(
+                    self.send_raw(b"GET /search/ HTTP/1.1\r\nHost: localhost\r\n\r\n", port=port)
+                )
+                self.assertEqual(st_ui, "HTTP/1.1 200 OK")
+                self.assertEqual(body_ui, b"<h1>HTML Search Page</h1>\n")
+
+                # /api/search serves the JSON search results
+                st_api, _, data_api = self.get_json(
+                    b"/api/search?q=customendpointtoken", port=port
+                )
+                self.assertEqual(st_api, "HTTP/1.1 200 OK")
+                self.assertEqual(data_api["total"], 1)
+                self.assertEqual(data_api["results"][0]["url"], "/posts/hello.html")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                _, err = proc.communicate(timeout=3)
+
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertNotIn("shadows existing", err)
+
+            # Invalid CLI combinations fail fast
+            missing_s = subprocess.run(
+                [BZOT_BIN, "-d", root, "-e", "/api/search"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(missing_s.returncode, 0)
+            self.assertIn("-S", missing_s.stderr)
+
+            bad_path = subprocess.run(
+                [BZOT_BIN, "-d", root, "-S", "-e", "/search/"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            self.assertNotEqual(bad_path.returncode, 0)
+
+            # Vhost bzot.conf search_path works with -I -t
+            conf_path = os.path.join(tmp_real, "bzot.conf")
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f"[server]\n"
+                    f"bind = {HOST}\n"
+                    f"port = 8081\n"
+                    f"[site a.test]\n"
+                    f"docroot = site\n"
+                    f"search = true\n"
+                    f"search_path = /api/search\n"
+                )
+            ins = subprocess.run(
+                [BZOT_BIN, "-f", conf_path, "-I", "-t", "http://a.test/api/search?q=customendpointtoken"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=3,
+            )
+            self.assertIn("enabled (/api/search)", ins.stdout)
+            self.assertIn("1 total matches", ins.stdout)
 
 
 class BzotRedirectsIntegrationTest(unittest.TestCase):

@@ -8,10 +8,7 @@
   - Proactively bump the version (SemVer: patch for fixes, minor for new features or significant hardening, major for breaking changes) when completing a notable set of changes.
   - Always bump the version immediately when the user says **"bump version"**.
 
-## User Preferences
-- Everything committed to repositories (code, comments, documentation, TODO files, commit messages, etc.) must be written in English.
-- Any change to user-facing functionality (build steps, CLI flags, how to run tests, new features, etc.) must be documented in the repository's `README.md`, in English.
-- Every non-trivial function in code must have a concise comment (in English) explaining its purpose and any non-obvious behavior.
+## Project Workflow
 - **Git workflow**: Always assume the git working tree/index is clean when starting new work. Handle feature branch creation/switching as needed, but never run `git commit`, `git merge`, or `git push` (the user manages those).
 - **Build & test workflow**: Only edit code, docs, and test files; never run `make`, compilers, or test suites (the user compiles and runs tests manually and will paste any compiler or test errors).
 - **File headers**: New source, header, and test files must use the header tagline `Bzot - Built with Zero Overhead & Tracking`.

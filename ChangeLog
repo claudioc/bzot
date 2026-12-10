@@ -2,6 +2,19 @@
 
 All notable changes to `bzot` are documented in this file.
 
+## 1.2.0 - 2026-12-10
+
+### Features
+- **Configurable search endpoint (`-e` / `search_path` in `lib/config.h`, `lib/config.c`, `main.c`)**: Added `-e <path>` and INI `search_path` (default `/search`, validated as a clean unreserved path up to 128 bytes and requiring `-S` / `search = true`), allowing sites with a static `<docroot>/search/index.html` UI page to serve search JSON at e.g. `/api/search` without route shadowing.
+- **Semantic `<main>` scoping & chrome exclusion (`lib/search.c`, `lib/search.h`)**: `search_extract_html()` now scopes `<h1>`, `<h2>`, and `<body>` extraction strictly to `<main>` when present (discarding skip-links, site banners, and outer chrome), falling back to `<body>` when `<main>` is absent while automatically skipping `<aside>` and top-level `<header>` banners outside `<main>`/`<article>`/`<section>`.
+- **Standard `data-nosnippet` subtree exclusion (`lib/search.c`)**: Added `attrs_has_nosnippet()` backed by a shared zero-copy `next_html_attr()` scanner (shared with `meta_is_robots_noindex()`) and a bounded nesting stack (`SEARCH_NS_STACK_MAX`) with HTML5 void-tag and implicit `<p>`/`<li>` closure handling so any element marked `data-nosnippet` is excluded from indexing and snippets.
+
+### Documentation
+- **Dedicated search guide (`SEARCH.md`, `README.md`)**: Added `SEARCH.md` documenting server-side CoW architecture, CLI/config/hot-reload operations, `-e`/`search_path` configuration, the `/search` JSON endpoint and vanilla JS integration, `<main>` and `data-nosnippet` authoring patterns, the additive field-boosted BM25 ranking formula, resource caps, and tradeoffs; streamlined `README.md` to link to `SEARCH.md`.
+
+### Testing
+- **Scoping, `data-nosnippet`, & `search_path` coverage (`tests/test_unit.c`, `tests/test_server.py`)**: Added C unit tests (`test_search_extract_scoping_and_nosnippet`, `config_validate_search_path()`, and `search_path` config/vhost parsing & rejection) and HTTP integration assertions verifying `<main>` scoping, `<aside>`/outer-`<header>` fallback, `data-nosnippet` edge cases, clean title-only snippets, and `-e` / `search_path` routing without shadowing.
+
 ## 1.1.1 - 2026-12-06
 
 ### Bug Fixes & Hardening

@@ -270,7 +270,7 @@ static void print_usage(const char *prog)
   fprintf(stderr,
           "Usage: %s [-f config_file] [-p port] [-d docroot] [-b bind_addr] [-s server_id] "
           "[-c cert.pem -k key.pem [-a client_ca.pem]] [-A auth_file [-R realm]] "
-          "[-P user] [-u user] [-S] [-r redirects_file] [-I [-t input]] [-Z] "
+          "[-P user] [-u user] [-S [-e path]] [-r redirects_file] [-I [-t input]] [-Z] "
           "[-L anon|errors|none|full] [-v] [-h]\n"
           "  -f file       Load [server] and optional [site] settings from INI config file\n"
           "  -p port       Port to listen on (default: %d)\n"
@@ -286,7 +286,8 @@ static void print_usage(const char *prog)
           "  -P user       Generate a bcrypt hash for user (writes to -A file or stdout)\n"
           "  -u user       Drop privileges to this user after binding socket\n"
           "                (required when started as root)\n"
-          "  -S            Enable in-memory full-text search endpoint (/search)\n"
+          "  -S            Enable in-memory full-text search endpoint\n"
+          "  -e path       URL path for the search endpoint (default: %s, requires -S)\n"
           "  -r file       Load URL redirect / 410 Gone rules from file\n"
           "  -I            Dry-run inspection for -d docroot and/or -r file, print stats,\n"
           "                and exit without binding a socket\n"
@@ -301,7 +302,8 @@ static void print_usage(const char *prog)
           BZOT_DEFAULT_CONFIG.docroot,
           BZOT_DEFAULT_CONFIG.bind_addr,
           BZOT_DEFAULT_CONFIG.server_identity,
-          BZOT_DEFAULT_CONFIG.auth_realm);
+          BZOT_DEFAULT_CONFIG.auth_realm,
+          BZOT_DEFAULT_CONFIG.search_path);
 }
 
 /*
@@ -607,15 +609,18 @@ static size_t clamp_utf8_len(const char *s, size_t max_bytes)
   return max_bytes;
 }
 
-/* Logs a warning if -S /search shadows a real file or directory at <docroot_real>/search. */
-static void warn_if_search_shadowed(const char *docroot_real)
+/* Logs a warning if the configured search endpoint shadows a file or directory under docroot. */
+static void warn_if_search_shadowed(const char *docroot_real, const char *search_path)
 {
-  char shadow_path[PATH_MAX + 16];
-  int sn = snprintf(shadow_path, sizeof(shadow_path), "%s/search", docroot_real);
+  char shadow_path[PATH_MAX + CONFIG_MAX_SEARCH_PATH_LEN + 2];
+  int sn = snprintf(shadow_path, sizeof(shadow_path), "%s%s", docroot_real, search_path);
   struct stat shadow_st;
   if (sn > 0 && (size_t)sn < sizeof(shadow_path) && lstat(shadow_path, &shadow_st) == 0)
   {
-    fprintf(stderr, "Warning: -S /search endpoint shadows existing '%s'\n", shadow_path);
+    fprintf(stderr,
+            "Warning: search endpoint '%s' shadows existing '%s'\n",
+            search_path,
+            shadow_path);
   }
 }
 
@@ -687,6 +692,7 @@ typedef struct
   const char *docroot_cfg;
   char docroot_real[PATH_MAX];
   bool enable_search;
+  const char *search_path;
   const char *redirects_file;
   char redirects_real[PATH_MAX];
   redirect_table_t *redirects;
@@ -1064,13 +1070,22 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
         return EXIT_FAILURE;
       }
 
+      char search_disp[CONFIG_MAX_SEARCH_PATH_LEN + 16];
+      if (s->enable_search)
+      {
+        snprintf(search_disp, sizeof(search_disp), "enabled (%s)", s->search_path);
+      }
+      else
+      {
+        snprintf(search_disp, sizeof(search_disp), "disabled");
+      }
       printf("  Docroot           : %s\n"
              "  Precompressed     : %s\n"
              "  Search            : %s\n"
              "  Redirects         : %s\n",
              s->docroot_real,
              s->allow_precompressed ? "enabled" : "disabled",
-             s->enable_search ? "enabled" : "disabled",
+             search_disp,
              (s->redirects_file != NULL) ? redir_real : "(none)");
       if (s->auth_file != NULL)
       {
@@ -1101,7 +1116,7 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
           fprintf(stderr, "Failed to build search index for '%s'\n", s->docroot_real);
           return EXIT_FAILURE;
         }
-        warn_if_search_shadowed(s->docroot_real);
+        warn_if_search_shadowed(s->docroot_real, s->search_path);
         search_stats_t st;
         search_get_stats(s->search_idx, &st);
         print_search_stats(s->docroot_real, &st);
@@ -1164,7 +1179,7 @@ static int run_inspect_vhosts(const bzot_config_t *cfg,
       }
     }
 
-    if (matched->search_idx != NULL && strcmp(path, "/search") == 0)
+    if (matched->search_idx != NULL && strcmp(path, matched->search_path) == 0)
     {
       char qbuf[HTTP_MAX_PATH];
       size_t limit = SEARCH_DEFAULT_LIMIT;
@@ -1247,6 +1262,16 @@ static int run_inspect_mode(const bzot_config_t *cfg,
 
     const char *conf_display =
         (config_real != NULL && config_real[0] != '\0') ? config_real : config_file;
+    char search_disp[CONFIG_MAX_SEARCH_PATH_LEN + 16];
+    if (cfg->enable_search)
+    {
+      snprintf(search_disp, sizeof(search_disp), "enabled (%s)", cfg->search_path);
+    }
+    else
+    {
+      snprintf(search_disp, sizeof(search_disp), "disabled");
+    }
+
     printf("Configuration inspection for %s:\n"
            "  Listen            : %s (%s)\n"
            "  Docroot           : %s\n"
@@ -1265,7 +1290,7 @@ static int run_inspect_mode(const bzot_config_t *cfg,
            (cfg->send_server_header && cfg->server_identity != NULL) ? cfg->server_identity
                                                                      : "(disabled)",
            cfg->enable_precompressed ? "enabled" : "disabled",
-           cfg->enable_search ? "enabled" : "disabled",
+           search_disp,
            (cfg->redirects_file != NULL) ? redir_real : "(none)");
     print_inspect_tls_paths(
         false, cfg->tls_cert, tls_cert_real, tls_key_real, cfg->tls_client_ca, tls_ca_real);
@@ -1289,7 +1314,7 @@ static int run_inspect_mode(const bzot_config_t *cfg,
       return EXIT_FAILURE;
     }
 
-    warn_if_search_shadowed(docroot_real);
+    warn_if_search_shadowed(docroot_real, cfg->search_path);
 
     search_stats_t st;
     search_get_stats(idx, &st);
@@ -1633,7 +1658,7 @@ static void handle_connection(int sockfd,
     goto done;
   }
 
-  if (site->search_idx != NULL && strcmp(req.path, "/search") == 0)
+  if (site->search_idx != NULL && strcmp(req.path, site->search_path) == 0)
   {
     int status = handle_search_request(&conn, &req, site->search_idx, server_header, is_private);
     access_log(log_mode, client_ip, log_host, status, method_str, req.path);
@@ -1708,12 +1733,13 @@ int main(int argc, char **argv)
   bool cli_set_auth_realm = false;
   bool cli_set_user = false;
   bool cli_set_search = false;
+  bool cli_set_search_path = false;
   bool cli_set_redirects = false;
   bool cli_set_precompressed = false;
   bool cli_set_log = false;
 
   int opt;
-  while ((opt = getopt(argc, argv, "f:p:d:b:s:c:k:a:A:R:P:u:Sr:It:ZL:vh")) != -1)
+  while ((opt = getopt(argc, argv, "f:p:d:b:s:c:k:a:A:R:P:u:Se:r:It:ZL:vh")) != -1)
   {
     switch (opt)
     {
@@ -1796,6 +1822,19 @@ int main(int argc, char **argv)
     case 'S':
       cli_cfg.enable_search = true;
       cli_set_search = true;
+      break;
+    case 'e':
+      if (!config_validate_search_path(optarg))
+      {
+        fprintf(stderr,
+                "Invalid search endpoint path '%s': must start with '/', no trailing '/', "
+                "'..', or special chars (max %d chars)\n",
+                optarg,
+                CONFIG_MAX_SEARCH_PATH_LEN);
+        return EXIT_FAILURE;
+      }
+      cli_cfg.search_path = optarg;
+      cli_set_search_path = true;
       break;
     case 'r':
       cli_cfg.redirects_file = optarg;
@@ -1888,6 +1927,7 @@ int main(int argc, char **argv)
     } site_cli[] = {
         {cli_set_docroot, "-d"},
         {cli_set_search, "-S"},
+        {cli_set_search_path, "-e"},
         {cli_set_redirects, "-r"},
         {cli_set_auth_file, "-A"},
         {cli_set_auth_realm, "-R"},
@@ -1953,6 +1993,11 @@ int main(int argc, char **argv)
   {
     cfg.enable_search = cli_cfg.enable_search;
   }
+  if (cli_set_search_path)
+  {
+    cfg.search_path = cli_cfg.search_path;
+    cfg.search_path_set = true;
+  }
   if (cli_set_redirects)
   {
     cfg.redirects_file = cli_cfg.redirects_file;
@@ -1992,6 +2037,11 @@ int main(int argc, char **argv)
               AUTH_MAX_REALM_LEN);
       goto cleanup;
     }
+    if (cfg.search_path_set && !cfg.enable_search)
+    {
+      fprintf(stderr, "-e <path> / search_path requires -S (search = true)\n");
+      goto cleanup;
+    }
     if (inspect_test != NULL && cfg.enable_search && cfg.redirects_file != NULL)
     {
       fprintf(stderr, "-t <input> cannot be combined with both -S and -r; test one at a time\n");
@@ -2012,6 +2062,7 @@ int main(int argc, char **argv)
   {
     sites[0].docroot_cfg = cfg.docroot;
     sites[0].enable_search = cfg.enable_search;
+    sites[0].search_path = cfg.search_path;
     sites[0].redirects_file = cfg.redirects_file;
     sites[0].auth_file = cfg.auth_file;
     sites[0].auth_realm = cfg.auth_realm;
@@ -2040,6 +2091,7 @@ int main(int argc, char **argv)
       dst->redirect_status = cs->redirect_status;
       dst->docroot_cfg = cs->docroot;
       dst->enable_search = cs->enable_search;
+      dst->search_path = cs->search_path;
       dst->redirects_file = cs->redirects_file;
       dst->auth_file = cs->auth_file;
       dst->auth_realm = cs->auth_realm;
@@ -2235,7 +2287,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "Failed to build search index for '%s'\n", s->docroot_real);
         goto cleanup;
       }
-      warn_if_search_shadowed(s->docroot_real);
+      warn_if_search_shadowed(s->docroot_real, s->search_path);
     }
     /*
      * Load redirects after privilege drop so startup and SIGHUP reloads run
@@ -2267,9 +2319,10 @@ int main(int argc, char **argv)
            sites[0].auth_store ? " (basic auth enabled)" : "");
     if (sites[0].search_idx != NULL)
     {
-      printf("Search index ready: %zu docs, %zu terms\n",
+      printf("Search index ready: %zu docs, %zu terms (%s)\n",
              search_doc_count(sites[0].search_idx),
-             search_term_count(sites[0].search_idx));
+             search_term_count(sites[0].search_idx),
+             sites[0].search_path);
     }
     if (sites[0].redirects != NULL)
     {

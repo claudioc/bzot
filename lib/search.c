@@ -126,14 +126,13 @@ static unsigned char ascii_lower(unsigned char c) {
   return c;
 }
 
-/* Case-insensitive ASCII substring search (portable replacement for strcasestr). */
-static bool contains_icase(const char *haystack, const char *needle) {
+/* Case-insensitive ASCII substring search over a bounded slice haystack[0..hlen). */
+static bool contains_icase(const char *haystack, size_t hlen, const char *needle) {
   size_t nlen = strlen(needle);
   if (nlen == 0) {
     return true;
   }
-  size_t hlen = strlen(haystack);
-  if (hlen < nlen) {
+  if (haystack == NULL || hlen < nlen) {
     return false;
   }
   for (size_t i = 0; i <= hlen - nlen; i++) {
@@ -342,6 +341,15 @@ static void strbuf_mark_space(strbuf_t *sb) {
   }
 }
 
+/* Resets a string buffer to empty without releasing its backing allocation. */
+static void strbuf_clear(strbuf_t *sb) {
+  sb->len = 0;
+  sb->pending_space = false;
+  if (sb->data != NULL) {
+    sb->data[0] = '\0';
+  }
+}
+
 static bool strbuf_append_raw(strbuf_t *sb, const char *bytes, size_t n) {
   if (n == 0) {
     return true;
@@ -418,6 +426,20 @@ static bool is_skip_tag(const char *tag) {
   return strcasecmp(tag, "script") == 0 || strcasecmp(tag, "style") == 0 ||
          strcasecmp(tag, "noscript") == 0 || strcasecmp(tag, "svg") == 0 ||
          strcasecmp(tag, "template") == 0 || strcasecmp(tag, "textarea") == 0;
+}
+
+/* Checks whether tag is an HTML5 void element that never has a closing tag. */
+static bool is_void_html_tag(const char *tag) {
+  static const char *const voids[] = {
+      "area", "base", "br",    "col",   "embed",  "hr",    "img",
+      "input", "link", "meta", "param", "source", "track", "wbr",
+  };
+  for (size_t i = 0; i < sizeof(voids) / sizeof(voids[0]); i++) {
+    if (strcasecmp(tag, voids[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /*
@@ -532,78 +554,122 @@ static void decode_html_entity(const char *html,
   (*pos)++;
 }
 
-/* Inspects attributes inside a <meta ...> tag slice for robots noindex. */
-static bool meta_is_robots_noindex(const char *attrs, size_t len) {
-  char name_val[64] = {0};
-  char content_val[256] = {0};
-  size_t i = 0;
-
-  while (i < len) {
-    while (i < len && (is_ascii_space((unsigned char)attrs[i]) || attrs[i] == '/')) {
-      i++;
+/*
+ * Scans the next attribute from an HTML opening-tag slice attrs[0..len),
+ * advancing *pos and setting zero-copy slices for the attribute name and
+ * optional value. Guarantees forward progress on malformed markup.
+ */
+static bool next_html_attr(const char *attrs,
+                           size_t len,
+                           size_t *pos,
+                           const char **key_out,
+                           size_t *key_len,
+                           const char **val_out,
+                           size_t *val_len) {
+  while (*pos < len) {
+    while (*pos < len && (is_ascii_space((unsigned char)attrs[*pos]) || attrs[*pos] == '/')) {
+      (*pos)++;
     }
-    if (i >= len) {
-      break;
-    }
-
-    size_t iter_start = i;
-    size_t kstart = i;
-    while (i < len && !is_ascii_space((unsigned char)attrs[i]) && attrs[i] != '=' &&
-           attrs[i] != '>') {
-      i++;
-    }
-    size_t klen = i - kstart;
-
-    while (i < len && is_ascii_space((unsigned char)attrs[i])) {
-      i++;
+    if (*pos >= len) {
+      return false;
     }
 
-    char val[256] = {0};
+    size_t iter_start = *pos;
+    size_t kstart = *pos;
+    while (*pos < len && !is_ascii_space((unsigned char)attrs[*pos]) && attrs[*pos] != '=' &&
+           attrs[*pos] != '>' && attrs[*pos] != '/') {
+      (*pos)++;
+    }
+    size_t klen = *pos - kstart;
+
+    while (*pos < len && is_ascii_space((unsigned char)attrs[*pos])) {
+      (*pos)++;
+    }
+
+    const char *vptr = NULL;
     size_t vlen = 0;
-    if (i < len && attrs[i] == '=') {
-      i++;
-      while (i < len && is_ascii_space((unsigned char)attrs[i])) {
-        i++;
+    if (*pos < len && attrs[*pos] == '=') {
+      (*pos)++;
+      while (*pos < len && is_ascii_space((unsigned char)attrs[*pos])) {
+        (*pos)++;
       }
-      if (i < len && (attrs[i] == '"' || attrs[i] == '\'')) {
-        char quote = attrs[i++];
-        while (i < len && attrs[i] != quote) {
-          if (vlen + 1 < sizeof(val)) {
-            val[vlen++] = attrs[i];
-          }
-          i++;
+      if (*pos < len && (attrs[*pos] == '"' || attrs[*pos] == '\'')) {
+        char quote = attrs[(*pos)++];
+        size_t vstart = *pos;
+        while (*pos < len && attrs[*pos] != quote) {
+          (*pos)++;
         }
-        if (i < len && attrs[i] == quote) {
-          i++;
+        vptr = attrs + vstart;
+        vlen = *pos - vstart;
+        if (*pos < len && attrs[*pos] == quote) {
+          (*pos)++;
         }
       } else {
-        while (i < len && !is_ascii_space((unsigned char)attrs[i]) && attrs[i] != '>') {
-          if (vlen + 1 < sizeof(val)) {
-            val[vlen++] = attrs[i];
-          }
-          i++;
+        size_t vstart = *pos;
+        while (*pos < len && !is_ascii_space((unsigned char)attrs[*pos]) && attrs[*pos] != '>') {
+          (*pos)++;
         }
+        vptr = attrs + vstart;
+        vlen = *pos - vstart;
       }
-    }
-    val[vlen] = '\0';
-
-    if (klen == 4 && strncasecmp(attrs + kstart, "name", 4) == 0) {
-      size_t copy = (vlen < sizeof(name_val) - 1) ? vlen : sizeof(name_val) - 1;
-      memcpy(name_val, val, copy);
-      name_val[copy] = '\0';
-    } else if (klen == 7 && strncasecmp(attrs + kstart, "content", 7) == 0) {
-      size_t copy = (vlen < sizeof(content_val) - 1) ? vlen : sizeof(content_val) - 1;
-      memcpy(content_val, val, copy);
-      content_val[copy] = '\0';
     }
 
     /* Guarantee forward progress on stray '>' or other unparsed delimiter bytes. */
-    if (i == iter_start) {
-      i++;
+    if (*pos == iter_start) {
+      (*pos)++;
+    }
+
+    if (klen > 0) {
+      *key_out = attrs + kstart;
+      *key_len = klen;
+      *val_out = vptr;
+      *val_len = vlen;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Inspects attributes inside a <meta ...> tag slice for robots noindex. */
+static bool meta_is_robots_noindex(const char *attrs, size_t len) {
+  const char *name_ptr = NULL;
+  size_t name_len = 0;
+  const char *content_ptr = NULL;
+  size_t content_len = 0;
+  size_t pos = 0;
+  const char *kptr = NULL;
+  const char *vptr = NULL;
+  size_t klen = 0;
+  size_t vlen = 0;
+
+  while (next_html_attr(attrs, len, &pos, &kptr, &klen, &vptr, &vlen)) {
+    if (klen == 4 && strncasecmp(kptr, "name", 4) == 0) {
+      name_ptr = vptr;
+      name_len = vlen;
+    } else if (klen == 7 && strncasecmp(kptr, "content", 7) == 0) {
+      content_ptr = vptr;
+      content_len = vlen;
     }
   }
 
-  return strcasecmp(name_val, "robots") == 0 && contains_icase(content_val, "noindex");
+  return name_ptr != NULL && name_len == 6 && strncasecmp(name_ptr, "robots", 6) == 0 &&
+         contains_icase(content_ptr, content_len, "noindex");
+}
+
+/* Checks whether an opening tag's attribute slice carries the boolean data-nosnippet attribute. */
+static bool attrs_has_nosnippet(const char *attrs, size_t len) {
+  size_t pos = 0;
+  const char *kptr = NULL;
+  const char *vptr = NULL;
+  size_t klen = 0;
+  size_t vlen = 0;
+
+  while (next_html_attr(attrs, len, &pos, &kptr, &klen, &vptr, &vlen)) {
+    if (klen == 14 && strncasecmp(kptr, "data-nosnippet", 14) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /* Finds the closing '>' of an HTML tag, ignoring '>' inside quoted attribute values. */
@@ -654,6 +720,30 @@ static bool is_head_tag(const char *tag) {
          strcasecmp(tag, "script") == 0 || strcasecmp(tag, "noscript") == 0;
 }
 
+#define SEARCH_NS_STACK_MAX 64
+#define SEARCH_TAG_NAME_MAX 32
+
+typedef struct {
+  bool in_head;
+  bool saw_main;
+  int main_depth;
+  int article_depth;
+  int section_depth;
+  int nav_depth;
+  int footer_depth;
+  int aside_depth;
+  int banner_header_depth;
+  size_t ns_depth;
+  size_t ns_overflow;
+} extract_scope_t;
+
+/* Checks whether body and heading text at the current DOM position must be excluded. */
+static bool scope_skips_body(const extract_scope_t *sc) {
+  return sc->in_head || (sc->saw_main && sc->main_depth == 0) || sc->nav_depth > 0 ||
+         sc->footer_depth > 0 || sc->aside_depth > 0 || sc->banner_header_depth > 0 ||
+         sc->ns_depth > 0;
+}
+
 int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
   if (out == NULL) {
     return -1;
@@ -668,13 +758,12 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
   strbuf_t h2_sb = {0};
   strbuf_t body_sb = {0};
 
-  bool in_head = false;
+  extract_scope_t sc = {0};
   bool in_title = false;
   bool in_h1 = false;
   bool in_h2 = false;
-  int nav_depth = 0;
-  int footer_depth = 0;
   char skip_tag[16] = {0};
+  char ns_stack[SEARCH_NS_STACK_MAX][SEARCH_TAG_NAME_MAX];
 
   size_t pos = 0;
   while (pos < len) {
@@ -729,7 +818,7 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
         nend++;
       }
 
-      char tag_name[32] = {0};
+      char tag_name[SEARCH_TAG_NAME_MAX] = {0};
       size_t tlen = nend - nstart;
       if (tlen > 0 && tlen < sizeof(tag_name)) {
         memcpy(tag_name, html + nstart, tlen);
@@ -753,13 +842,22 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
                            is_head_tag(tag_name) || is_block)) {
             in_title = false;
           }
-          if (in_head && (strcasecmp(tag_name, "body") == 0 ||
-                          (is_block && strcasecmp(tag_name, "title") != 0))) {
-            in_head = false;
+          if (sc.in_head && (strcasecmp(tag_name, "body") == 0 ||
+                             (is_block && strcasecmp(tag_name, "title") != 0))) {
+            sc.in_head = false;
           }
           if ((in_h1 || in_h2) && is_block && strcasecmp(tag_name, "br") != 0) {
             in_h1 = false;
             in_h2 = false;
+          }
+
+          /* Implicit HTML5 closure for unclosed <p> and <li> inside data-nosnippet. */
+          if (sc.ns_depth > 0 && sc.ns_overflow == 0) {
+            const char *top = ns_stack[sc.ns_depth - 1];
+            if ((is_block && strcasecmp(tag_name, "br") != 0 && strcasecmp(top, "p") == 0) ||
+                (strcasecmp(tag_name, "li") == 0 && strcasecmp(top, "li") == 0)) {
+              sc.ns_depth--;
+            }
           }
 
           if (strcasecmp(tag_name, "meta") == 0 && nend < end) {
@@ -772,47 +870,130 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
               memcpy(skip_tag, tag_name, slen + 1);
             }
           } else if (!self_closing) {
+            if (!is_void_html_tag(tag_name)) {
+              if (sc.ns_depth > 0) {
+                if (sc.ns_depth < SEARCH_NS_STACK_MAX) {
+                  memcpy(ns_stack[sc.ns_depth++], tag_name, tlen + 1);
+                } else {
+                  sc.ns_overflow++;
+                }
+              } else if (nend < end && strcasecmp(tag_name, "html") != 0 &&
+                         strcasecmp(tag_name, "head") != 0 && strcasecmp(tag_name, "body") != 0 &&
+                         strcasecmp(tag_name, "title") != 0 &&
+                         attrs_has_nosnippet(html + nend, end - nend)) {
+                memcpy(ns_stack[0], tag_name, tlen + 1);
+                sc.ns_depth = 1;
+                sc.ns_overflow = 0;
+              }
+            }
+
             if (strcasecmp(tag_name, "head") == 0) {
-              in_head = true;
+              sc.in_head = true;
             } else if (strcasecmp(tag_name, "body") == 0) {
-              in_head = false;
+              sc.in_head = false;
               in_title = false;
             } else if (strcasecmp(tag_name, "title") == 0) {
               in_title = true;
-            } else if (strcasecmp(tag_name, "h1") == 0) {
-              in_h1 = true;
-            } else if (strcasecmp(tag_name, "h2") == 0) {
-              in_h2 = true;
+            } else if (strcasecmp(tag_name, "main") == 0) {
+              if (!sc.saw_main) {
+                sc.saw_main = true;
+                strbuf_clear(&body_sb);
+                strbuf_clear(&h1_sb);
+                strbuf_clear(&h2_sb);
+                in_h1 = false;
+                in_h2 = false;
+              }
+              sc.main_depth++;
+              sc.nav_depth = 0;
+              sc.footer_depth = 0;
+              sc.aside_depth = 0;
+              sc.banner_header_depth = 0;
+            } else if (strcasecmp(tag_name, "article") == 0) {
+              sc.article_depth++;
+              if (sc.aside_depth == 0) {
+                sc.nav_depth = 0;
+                sc.footer_depth = 0;
+                sc.banner_header_depth = 0;
+              }
+            } else if (strcasecmp(tag_name, "section") == 0) {
+              sc.section_depth++;
             } else if (strcasecmp(tag_name, "nav") == 0) {
-              nav_depth++;
+              sc.nav_depth++;
             } else if (strcasecmp(tag_name, "footer") == 0) {
-              footer_depth++;
-            } else if (strcasecmp(tag_name, "main") == 0 || strcasecmp(tag_name, "article") == 0) {
-              nav_depth = 0;
-              footer_depth = 0;
+              sc.footer_depth++;
+            } else if (strcasecmp(tag_name, "aside") == 0) {
+              sc.aside_depth++;
+            } else if (strcasecmp(tag_name, "header") == 0) {
+              if (sc.banner_header_depth > 0 ||
+                  (sc.main_depth == 0 && sc.article_depth == 0 && sc.section_depth == 0)) {
+                sc.banner_header_depth++;
+              }
+            } else if (strcasecmp(tag_name, "h1") == 0) {
+              if (!scope_skips_body(&sc)) {
+                in_h1 = true;
+              }
+            } else if (strcasecmp(tag_name, "h2") == 0) {
+              if (!scope_skips_body(&sc)) {
+                in_h2 = true;
+              }
             }
           }
         } else {
+          if (sc.ns_depth > 0 && strcasecmp(tag_name, "body") != 0 &&
+              strcasecmp(tag_name, "html") != 0) {
+            if (sc.ns_overflow > 0) {
+              sc.ns_overflow--;
+            } else {
+              for (size_t k = sc.ns_depth; k > 0; k--) {
+                if (strcasecmp(ns_stack[k - 1], tag_name) == 0) {
+                  sc.ns_depth = k - 1;
+                  break;
+                }
+              }
+            }
+          }
+
           if (strcasecmp(tag_name, "head") == 0) {
-            in_head = false;
+            sc.in_head = false;
             in_title = false;
           } else if (strcasecmp(tag_name, "body") == 0 || strcasecmp(tag_name, "html") == 0) {
-            in_head = false;
             in_title = false;
             in_h1 = false;
             in_h2 = false;
-            nav_depth = 0;
-            footer_depth = 0;
+            sc.in_head = false;
+            sc.main_depth = 0;
+            sc.article_depth = 0;
+            sc.section_depth = 0;
+            sc.nav_depth = 0;
+            sc.footer_depth = 0;
+            sc.aside_depth = 0;
+            sc.banner_header_depth = 0;
+            sc.ns_depth = 0;
+            sc.ns_overflow = 0;
           } else if (strcasecmp(tag_name, "title") == 0) {
             in_title = false;
           } else if (strcasecmp(tag_name, "h1") == 0) {
             in_h1 = false;
           } else if (strcasecmp(tag_name, "h2") == 0) {
             in_h2 = false;
-          } else if (strcasecmp(tag_name, "nav") == 0 && nav_depth > 0) {
-            nav_depth--;
-          } else if (strcasecmp(tag_name, "footer") == 0 && footer_depth > 0) {
-            footer_depth--;
+          } else if (strcasecmp(tag_name, "main") == 0 && sc.main_depth > 0) {
+            sc.main_depth--;
+            if (sc.main_depth == 0) {
+              in_h1 = false;
+              in_h2 = false;
+            }
+          } else if (strcasecmp(tag_name, "article") == 0 && sc.article_depth > 0) {
+            sc.article_depth--;
+          } else if (strcasecmp(tag_name, "section") == 0 && sc.section_depth > 0) {
+            sc.section_depth--;
+          } else if (strcasecmp(tag_name, "nav") == 0 && sc.nav_depth > 0) {
+            sc.nav_depth--;
+          } else if (strcasecmp(tag_name, "footer") == 0 && sc.footer_depth > 0) {
+            sc.footer_depth--;
+          } else if (strcasecmp(tag_name, "aside") == 0 && sc.aside_depth > 0) {
+            sc.aside_depth--;
+          } else if (strcasecmp(tag_name, "header") == 0 && sc.banner_header_depth > 0) {
+            sc.banner_header_depth--;
           }
         }
 
@@ -840,7 +1021,7 @@ int search_extract_html(const char *html, size_t len, search_html_doc_t *out) {
     bool ok = true;
     if (in_title) {
       ok = strbuf_append_text(&title_sb, decoded, dlen);
-    } else if (!in_head && nav_depth == 0 && footer_depth == 0) {
+    } else if (!scope_skips_body(&sc)) {
       ok = strbuf_append_text(&body_sb, decoded, dlen);
       if (ok && in_h1) {
         ok = strbuf_append_text(&h1_sb, decoded, dlen);

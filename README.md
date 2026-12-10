@@ -44,7 +44,7 @@ Built with Zero Overhead & Tracking
 ## Main Features at a Glance
 
 - **Zero-dependency HTTP / optional HTTPS server** ([Quick Start](#quick-start)): Single small C binary with zero external dependencies when compiled HTTP-only (`TLS=0`), or linked only against OpenSSL (`TLS=1`, default) for TLS 1.2+, mutual TLS (`-a`), conditional caching (`ETag`, `If-None-Match`, `If-Modified-Since`), HTTP `Range` (`206`/`416`), and pre-compressed `.br`/`.gz` serving.
-- **Built-in full-text search (`-S`)** ([Full-Text Search Engine](#full-text-search-engine)): In-memory inverted index over `.html` files with BM25-inspired ranking, title/heading/body weighting, Latin-1 accent folding, prefix matching, and JSON snippets at `/search?q=...`, hot-reloadable via `SIGHUP` and inspectable offline via `-I -t`.
+- **Built-in full-text search (`-S`)** ([Full-Text Search Engine](#full-text-search-engine), [SEARCH.md](SEARCH.md)): In-memory inverted index over `.html` files with BM25-inspired ranking, `<main>` content scoping, `data-nosnippet` exclusions, Latin-1 accent folding, prefix matching, and JSON snippets at `/search?q=...`, hot-reloadable via `SIGHUP` and inspectable offline via `-I -t`.
 - **Static `_redirects` and `410 Gone` (`-r`)** ([Redirects (`_redirects`)](#redirects-_redirects)): Netlify-style redirect rules (`301`/`302`/`307`/`308`, exact paths, `/*` `:splat` wildcards, query preservation, external targets) and `410 Gone` (with optional custom `410.html`), strictly validated at startup, hidden over HTTP, hot-reloadable via `SIGHUP`, and testable offline via `-I -t`.
 - **Virtual hosts, SNI, and `bzot.conf` (`-f`)** ([Virtual Hosts & SNI](#virtual-hosts--sni-site-host)): Serve multiple independent sites and domain-level redirects from one INI file with per-site docroots, search, redirects, Basic Auth, and TLS/mTLS certificates, rejecting unknown or mismatched `Host:` / SNI requests with `421 Misdirected Request`.
 - **Security and privacy by default** ([Logging and Privacy](#logging-and-privacy)): Built-in bcrypt HTTP Basic Auth (`-A` / `-P`), strict path-traversal and symlink confinement, dotfile hiding, privilege dropping (`-u`), default `/24` IPv4 and `/48` IPv6 anonymized access logs (`-L anon`), and hardened security/privacy headers on every response.
@@ -125,13 +125,14 @@ make clean
 | `-b <addr>` | `bind` | `[server]` | IPv4 or IPv6 address to bind to (default: `127.0.0.1`; use `::` for dual-stack IPv6 + IPv4) |
 | `-p <port>` | `port` | `[server]` | Port to listen on (default: `8081`) |
 | `-u <user>` | `user` | `[server]` | Drop root privileges to this user after binding socket and loading TLS keys (required when `root`) |
-| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.1.1`) |
+| `-s <id>` | `server` | `[server]` | `Server` header value, or `""` to omit it (default: `bzot/1.2.0`) |
 | `-L <mode>` | `log` | `[server]` | Access log mode: `anon` (default, `/24` IPv4 and `/48` IPv6 mask), `errors`, `none`, or `full` |
 | `-c <cert.pem>` | `tls_cert` | `[server]` / `[site]` | TLS certificate chain in PEM format (enables HTTPS) |
 | `-k <key.pem>` | `tls_key` | `[server]` / `[site]` | TLS private key in PEM format (required with `-c` / `tls_cert`) |
 | `-a <ca.pem>` | `tls_client_ca` | `[server]` / `[site]` | Require TLS client certificates signed by this CA (mutual TLS) |
 | `-d <dir>` | `docroot` | `[site]`* | Directory to serve static files from (default: `.`) |
 | `-S` | `search` | `[site]`* | Enable built-in in-memory full-text search endpoint (`/search`; `true`/`false`) |
+| `-e <path>` | `search_path` | `[site]`* | URL path for the search JSON endpoint (default: `/search`, requires `-S` / `search = true`) |
 | `-r <file>` | `redirects` | `[site]`* | Load URL redirect and `410 Gone` rules from `<file>` |
 | `-A <file>` | `auth_file` | `[site]`* | Enable HTTP Basic Auth using an `htpasswd`-format bcrypt file |
 | `-R <realm>` | `auth_realm` | `[site]`* | HTTP Basic Auth realm (default: `Restricted`, requires `-A` / `auth_file`) |
@@ -211,7 +212,7 @@ tls_client_ca = certs/cf-origin-pull-ca.pem
 Virtual host rules:
 
 - **Exact hosts & aliases (no wildcards)**: Each `[site ...]` lists 1 to 8 space-separated exact hostnames (lowercased; duplicate hosts across sites and wildcards like `*` are rejected). Requests match normalized `Host` (case-insensitive, `:port` stripped).
-- **Strict `[server]` and CLI separation**: Whenever at least one `[site]` section is defined, site-scoped settings (`docroot`, `search`, `redirects`, `auth_file`, `auth_realm`, `precompressed`) are forbidden inside `[server]`, and site-scoped CLI flags (`-d`, `-S`, `-r`, `-A`, `-R`, `-Z`) are rejected. `[server]` retains global runtime settings (`bind`, `port`, `user`, `server`, `log`) plus optional shared `tls_cert` / `tls_key` / `tls_client_ca`.
+- **Strict `[server]` and CLI separation**: Whenever at least one `[site]` section is defined, site-scoped settings (`docroot`, `search`, `search_path`, `redirects`, `auth_file`, `auth_realm`, `precompressed`) are forbidden inside `[server]`, and site-scoped CLI flags (`-d`, `-S`, `-e`, `-r`, `-A`, `-R`, `-Z`) are rejected. `[server]` retains global runtime settings (`bind`, `port`, `user`, `server`, `log`) plus optional shared `tls_cert` / `tls_key` / `tls_client_ca`.
 - **Fail-closed alien hosts (`421`)**: Defining `[site]` sections enables an explicit allowlist: unmatched `Host:` headers and HTTP/1.0 requests without `Host:` return `421 Misdirected Request`.
 - **Domain-level redirects**: A `[site]` can set `redirect = http(s)://...` (and optional `redirect_status` `301`, `302`, `307`, or `308`, default `301`) instead of `docroot`, forwarding the request path and query string directly (`https://target/path?query`).
 - **TLS & SNI**: Every `[site]` inherits `[server]` `tls_cert`/`tls_key`/`tls_client_ca` unless it overrides them, and all sites must either use HTTPS or HTTP together (no mixed HTTP/HTTPS). When TLS is enabled in virtual-host mode, OpenSSL selects the certificate and optional client CA (`mTLS`) from TLS SNI, aborts unknown or missing SNI names, and rejects any mismatch between TLS SNI and the HTTP `Host:` header with `421 Misdirected Request`.
@@ -267,7 +268,7 @@ Security notes:
 
 ### HTTP JSON Endpoint (`-S`)
 
-Search is opt-in and disabled by default (`/search` returns `404 Not Found` unless `-S` is passed):
+Search is opt-in and disabled by default (`/search` returns `404 Not Found` unless `-S` is passed). Use `-e <path>` (or `search_path` in `bzot.conf`) to move the JSON endpoint (for example `/api/search`) so `<docroot>/search/index.html` can serve an HTML search UI at `/search/` without collision:
 
 ```sh
 ./bzot -p 8081 -d /path/to/site -S
@@ -341,40 +342,13 @@ sudo systemctl reload bzot
 
 `SIGHUP` sets an async-signal-safe flag in the parent process, which rebuilds the index between `poll()`/`accept()` cycles and swaps it atomically for subsequent forked workers. If the rebuild fails (for example, if the document root is temporarily inaccessible), `bzot` logs an error to `stderr` and keeps serving the previous index. When neither `-S` nor `-r` is enabled, `SIGHUP` is safely ignored.
 
-<details>
-<summary><strong>Algorithm and Design Approach (HTML extraction, BM25 ranking &amp; resource caps)</strong></summary>
+### Controlling What Gets Indexed
 
-1. **Copy-on-Write In-Memory Inverted Index**:
-   When `-S` is enabled, the parent process crawls the document root once at startup (after dropping privileges with `-u` and before entering the `accept()`/`fork()` loop). Because forked workers only read the index, the OS shares its physical memory pages across all worker processes via Copy-on-Write with zero per-request disk I/O or lock contention.
-2. **Document Discovery, URL Mapping & Privacy**:
-   - Recursively walks the document root for regular `.html` files (up to directory depth `32`, `65536` discovered files sorted lexicographically before capping at `4096` indexed documents for deterministic selection).
-   - Skips symlinks (`lstat` + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`), dotfiles/dot-directories, root `404.html` / `410.html`, and pages containing `<meta name="robots" content="...noindex...">`.
-   - Maps exact lowercase `index.html` to `/` and `dir/index.html` to `/dir/` (leaving e.g. `dir/Index.html` as `/dir/Index.html`, matching static file serving), and percent-encodes special URL bytes (spaces, `#`, `%`, non-ASCII).
-   - **Privacy caveat**: Any `.html` file inside `<docroot>` that is not in a dot-directory becomes discoverable through `/search` even if nothing links to it. Add `<meta name="robots" content="noindex">` (or keep drafts out of `<docroot>`) to exclude it.
-   - **Route shadowing**: When `-S` is enabled, `/search` always routes to the search endpoint and shadows any static `search` or `search/index.html` inside `<docroot>` (logged as a warning on `stderr` at startup).
-3. **Single-Pass HTML Extraction & Malformed-Markup Recovery**:
-   - Extracts `<title>`, `<h1>`, `<h2>`, and `<body>` text in a single pass while decoding common named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, dashes, typographic quotes, `&hellip;`) and numeric entities (`&#NNN;`, `&#xHHH;`).
-   - Ignores HTML comments, `<!DOCTYPE>` / `<?...?>` declarations, raw/embedded blocks (`<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>`, `<textarea>`), and site-chrome elements (`<nav>`, `<footer>`) so navigation menus and footers do not pollute results or snippets.
-   - **Malformed-HTML recovery**: Real-world HTML frequently omits closing tags or contains unescaped `<`. To avoid letting broken markup swallow the rest of a page:
-     - Unclosed `<title>` automatically closes upon encountering `</head>`, `<body>`, `<head>`, head-level tags (`<meta>`, `<link>`, `<base>`, `<style>`, `<script>`, `<noscript>`), or any block-level tag.
-     - Unclosed `<h1>` or `<h2>` automatically closes on any block-level opening tag (except `<br>`) as well as `</body>` or `</html>`.
-     - Unclosed `<nav>` or `<footer>` resets when `<main>`, `<article>`, `</body>`, or `</html>` is reached.
-     - Bare `<` not followed by an ASCII letter, `!`, `?`, or `/<letter>` (for instance `1 < 2` or a trailing `<` at EOF) is preserved as literal text.
-     - Caveat: unclosed or unbalanced quotes inside an HTML tag (`<p class="unclosed>`) cause the tag scanner to skip forward to the matching quote or EOF, just like standard HTML tokenizers.
-4. **Tokenization & Normalization**:
-   - ASCII letters/digits are lowercased and Latin-1 accented letters (`À-ÿ` variants such as `caffè`) are folded to base ASCII (`caffe`), bounded to `[2..64]` characters per token.
-   - **Scope & limits**: Characters outside ASCII `[a-z0-9]` and Latin-1 accented letters (including `ß`, `æ`, `œ`, punctuation, and non-Latin scripts) act as token separators, and single-character tokens (such as `C` or `0` in `0.6.0`) are ignored.
-5. **Additive Field-Boosted BM25 Ranking, AND & Prefix Matching**:
-   - Terms are stored in a lexicographically sorted array and looked up via binary search (`O(log V)`).
-   - Queries are capped at `200` UTF-8 bytes and up to `8` unique normalized terms, evaluated with **AND** semantics (a document must match every query term).
-   - Terms of `>= 3` characters perform prefix matching over adjacent sorted terms (capped at `128` expansions per query term, giving exact matches a `1.25x` score multiplier). Terms of `2` characters match exact tokens only to avoid high-fanout prefix scans.
-   - Each matching posting combines Okapi BM25 on `<body>` term frequency and document length (`k1 = 1.2`, `b = 0.4`) with length-independent additive structural boosts (`+4.0` for `<title>`, `+2.5` for `<h1>`, `+1.5` for `<h2>`). To prevent repetitive prefix variants in a long body from inflating a match past a title hit, each query term contributes only its **maximum** score across expanded terms per document.
-6. **Snippets**:
-   - Generates a ~160-byte plain-text snippet from extracted `<body>` text centered around the first matching body word (or starting from byte `0` for title-only matches), snapped cleanly to UTF-8 codepoint and word boundaries with `...` ellipses when trimmed.
-7. **Protective Resource Caps**:
-   - Maximum `65536` discovered files, `4096` indexed documents, `2 MiB` per `.html` file, `64 MiB` total extracted text RAM budget, directory recursion depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`. Warnings are printed to `stderr` whenever files or pages are skipped by any cap.
+- **Automatic `<main>` scoping & chrome exclusion**: When a page has `<main>`, `bzot` indexes headings and body text strictly inside `<main>` (skipping `"Skip to main content"` links and site banners). With or without `<main>`, `<nav>`, `<footer>`, `<aside>`, top-level `<header>` banners outside `<main>`/`<article>`/`<section>`, `<script>`, `<style>`, `<svg>`, `<noscript>`, `<template>`, and `<textarea>` are excluded automatically.
+- **Subtree opt-out (`data-nosnippet`)**: Add the standard boolean `data-nosnippet` attribute to any element inside `<main>` (such as breadcrumbs, share widgets, or related-post lists) to exclude its subtree from indexing and snippets.
+- **Whole-page opt-out (`noindex`)**: Add `<meta name="robots" content="noindex">` inside `<head>` to exclude an entire page (dotfiles, symlinks, and root `404.html`/`410.html` are always skipped).
 
-</details>
+See **[`SEARCH.md`](SEARCH.md)** for the full search guide, including a vanilla JS frontend example, HTML authoring patterns, the additive field-boosted BM25 ranking formula, resource caps, and design tradeoffs.
 
 ## Redirects (`_redirects`)
 
@@ -571,7 +545,7 @@ On your VPS firewall (e.g. Hetzner Cloud Firewall or `ufw`), restrict inbound TC
 - **TLS & Basic Auth**:
   - TLS certificates (`-c`/`-k`/`-a`) and Basic Auth files (`-A`) are loaded once before dropping privileges (`-u`) so they can remain `chmod 600` owned by `root`; rotating certs or passwords requires a restart rather than `SIGHUP`.
   - Basic Auth (`-A`) is site-wide (no per-path rules), supports bcrypt only (`$2a$`/`$2b$`/`$2y$`, cost `4..14`, max `72`-byte passwords), and runs bcrypt on every request (intentionally CPU-bound).
-- **Search engine (`-S`)**:
+- **Search engine (`-S`, see [`SEARCH.md`](SEARCH.md))**:
   - ASCII + Latin-1 accent folding only: no stemming, fuzzy/typo tolerance, quoted phrase matching, or non-Latin/CJK word segmentation; single-character tokens are skipped and prefix expansion starts at `3` characters.
   - Snapshot index built at startup and updated only on `SIGHUP` (regular `.html` files only; symlinks skipped; unlinked `.html` files under `<docroot>` remain searchable unless excluded with `<meta name="robots" content="noindex">`).
   - Resource caps: `4096` documents (`65536` discovered files), `2 MiB` per `.html` file, `64 MiB` extracted text, depth `32`, `200`-byte / `8`-term queries, `128` prefix expansions per term, and `limit` `1..50`.

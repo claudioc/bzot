@@ -82,8 +82,11 @@ size_t search_normalize_token(const char *src, size_t src_len, char *dst, size_t
 
 /*
  * Extracts plain text fields (title, h1, h2, body) and robots noindex metadata
- * from an HTML document buffer. Caller must free out via search_html_doc_free().
- * Returns 0 on success, -1 on error.
+ * from an HTML document buffer. When <main> is present, h1, h2, and body text
+ * are scoped to <main>; otherwise they fall back to <body>. Excludes raw tags,
+ * <nav>, <footer>, <aside>, top-level <header> elements outside <main>,
+ * <article>, or <section>, and any subtree carrying data-nosnippet.
+ * Caller must free out via search_html_doc_free(). Returns 0 on success, -1 on error.
  */
 int search_extract_html(const char *html, size_t len, search_html_doc_t *out);
 
